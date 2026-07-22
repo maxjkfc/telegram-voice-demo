@@ -1,11 +1,17 @@
 """每個內建聲音各錄一段樣本，讓你用耳朵選，順便驗證哪些名字這個模型真的吃。
 
-    uv run voice_sample.py                    # 全部候選聲音各一段
+    uv run voice_sample.py                    # 預設 8 個（Live API 文件列的那批）
+    uv run voice_sample.py --all              # 全部 30 個（TTS 文件列的完整清單）
     uv run voice_sample.py Kore Puck          # 只試這幾個
     uv run voice_sample.py --text "你好，我是小林"
 
 輸出到 samples/<voice>.wav（24kHz mono），用什麼播都行：
     afplay samples/Kore.wav
+
+為什麼有兩份清單：Gemini 官方文件對「Live（即時雙向）」和「TTS（非即時生成）」
+兩種 API 列的聲音數量不一致 —— Live guide 只點名 8 個，TTS guide 列了 30 個帶風格
+描述的完整清單，兩份文件互相沒有交叉引用對方是不是子集。與其猜，不如兩份都放
+進來，讓這支腳本對「目前設定的這個 MODEL」實測出真正能用的集合。
 """
 import asyncio
 import os
@@ -22,9 +28,23 @@ os.environ.setdefault('TG_API_HASH', 'x')
 import main as m  # noqa: E402
 
 OUT_DIR = Path('samples')
-# 候選名單。Gemini 文件列的那批，但**能不能用以這支跑出來的結果為準** ——
-# 不同模型/區域支援的集合不一樣，跑完看哪些成功就是哪些能用。
+
+# Live guide 明確點名的 8 個（預設跑這份，較快）
 CANDIDATES = ['Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede']
+
+# TTS guide 的完整 30 個，含官方風格描述（--all 才跑；能不能用以這支跑出來的結果為準）
+ALL_VOICES = {
+    'Zephyr': 'Bright', 'Puck': 'Upbeat', 'Charon': 'Informative', 'Kore': 'Firm',
+    'Fenrir': 'Excitable', 'Leda': 'Youthful', 'Orus': 'Firm', 'Aoede': 'Breezy',
+    'Callirrhoe': 'Easy-going', 'Autonoe': 'Bright', 'Enceladus': 'Breathy',
+    'Iapetus': 'Clear', 'Umbriel': 'Easy-going', 'Algieba': 'Smooth',
+    'Despina': 'Smooth', 'Erinome': 'Clear', 'Algenib': 'Gravelly',
+    'Rasalgethi': 'Informative', 'Laomedeia': 'Upbeat', 'Achernar': 'Soft',
+    'Alnilam': 'Firm', 'Schedar': 'Even', 'Gacrux': 'Mature',
+    'Pulcherrima': 'Forward', 'Achird': 'Friendly', 'Zubenelgenubi': 'Casual',
+    'Vindemiatrix': 'Gentle', 'Sadachbia': 'Lively', 'Sadaltager': 'Knowledgeable',
+    'Sulafat': 'Warm',
+}
 DEFAULT_LINE = '您好，這裡是客服中心，請問有什麼可以幫您的嗎？'
 
 
@@ -66,7 +86,9 @@ async def main():
         i = args.index('--text')
         line = args[i + 1]
         args = args[:i] + args[i + 2:]
-    voices = args or CANDIDATES
+    use_all = '--all' in args
+    args = [a for a in args if a != '--all']
+    voices = args or (list(ALL_VOICES) if use_all else CANDIDATES)
 
     client = m.build_gemini_client()
     ok, bad = [], []
@@ -74,7 +96,8 @@ async def main():
         try:
             n = await sample(client, v, line)
             ok.append(v)
-            print(f'{v:10} ok  {n / 2 / 24_000:.1f}s  → samples/{v}.wav')
+            style = f'（{ALL_VOICES[v]}）' if v in ALL_VOICES else ''
+            print(f'{v:14}{style:14} ok  {n / 2 / 24_000:.1f}s  → samples/{v}.wav')
         except Exception as e:  # noqa: BLE001 — 目的就是分辨哪些名字不被接受
             bad.append(v)
             print(f'{v:10} 失敗  {type(e).__name__}: {str(e)[:90]}')

@@ -142,11 +142,16 @@ sequenceDiagram
 音色不要用猜的，先聽：
 
 ```bash
-uv run voice_sample.py
+uv run voice_sample.py       # 預設 8 個（Live guide 點名的那批）
+uv run voice_sample.py --all # 全部 30 個（TTS guide 的完整清單，含官方風格描述）
 ```
 
-每個候選聲音各錄一段 `samples/<voice>.wav`（24k mono），並且**印出哪些名字這個模型真的吃** —
-不同模型與區域支援的集合不一樣，跑出來的結果才算數。聽一輪：
+有兩份清單是因為 Google 官方文件本身不一致：Live（即時雙向）guide 只點名 8 個聲音，
+TTS（非即時生成）guide 列了 30 個帶風格描述的完整清單，兩份文件沒有互相交叉引用
+誰是誰的子集。與其猜，兩份都放進來，讓這支腳本對*目前設定的這個 `GEMINI_MODEL`*
+實測出真正能用的集合 — 跑出來、印出「ok」的才算數。
+
+每個聲音錄一段 `samples/<voice>.wav`（24k mono），聽一輪：
 
 ```bash
 for f in samples/*.wav; do echo $f; afplay $f; done
@@ -154,6 +159,11 @@ for f in samples/*.wav; do echo $f; afplay $f; done
 
 換自己的台詞：`uv run voice_sample.py --text "您好，這裡是小林"`，只試特定幾個：
 `uv run voice_sample.py Kore Puck`。
+
+Google 官方**不標男女**，30 個聲音都只給風格形容詞（Firm / Bright / Warm / Gravelly…），
+沒有 gender 欄位。想要男聲女聲得自己聽 — 一般聽感上 Puck / Fenrir / Orus / Charon
+偏男聲，Kore / Leda / Aoede / Zephyr 偏女聲，但這是耳朵判斷不是官方分類，
+`--all` 跑完自己聽一輪最準。
 
 口氣是靠 `SYSTEM_PROMPT` 而不是靠音色 — 同一個音色寫「講話慢、有耐心、多用問句」跟
 寫「乾脆俐落、直接報價」聽起來會是兩個人。要對齊 likochat 的 AI 員工人設，
