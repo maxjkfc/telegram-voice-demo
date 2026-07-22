@@ -90,6 +90,9 @@ class CallBridge:
         self.samples: list[tuple[float, float]] = []  # (e2e, gemini) 每回合一筆
         # 逐字稿：Gemini 是一小段一小段回，湊到 finished 才算一句
         self._say: dict[str, str] = {'customer': '', 'ai': ''}
+        # 「有沒有輸入進去」的即時提示：本機偵測到聲音、Gemini 即時聽到的內容，兩層各自獨立
+        self._mic_active = False
+        self._last_interim = ''
         self.transcript_path = TRANSCRIPT_DIR / (
             f'{datetime.now():%Y%m%d-%H%M%S}-{chat_id}.jsonl'
         )
@@ -104,11 +107,20 @@ class CallBridge:
         )
 
     async def feed(self, pcm: bytes):
-        """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音。"""
-        if self._session is None:
-            return
+        """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音。
+
+        RMS 檢查刻意放在 session-ready 檢查之前：純本機事實，跟 Gemini 連上了沒無關，
+        這樣連線握手期間開口講話也看得到「有偵測到聲音」，不用等 session 才有回饋。
+        """
         if _rms(pcm) > SPEECH_RMS:
             self._t_speech_end = time.monotonic()
+            if not self._mic_active:
+                self._mic_active = True
+                log.info('🎤 偵測到聲音（本機端，尚未確認送達 Gemini）')
+        else:
+            self._mic_active = False
+        if self._session is None:
+            return
         await self._session.send_realtime_input(
             audio=gt.Blob(data=pcm, mime_type=f'audio/pcm;rate={IN_RATE}'),
         )
@@ -128,6 +140,7 @@ class CallBridge:
                 if sc:
                     self._on_transcript('customer', sc.input_transcription)
                     self._on_transcript('ai', sc.output_transcription)
+                    self._on_interim(sc.interim_input_transcription)
                 if data := msg.data:
                     if not self._turn_live:
                         self._turn_live = True
@@ -135,6 +148,7 @@ class CallBridge:
                     await self._out.put(data)
                 if sc and (sc.turn_complete or sc.generation_complete):
                     self._turn_live = False
+                    self._last_interim = ''  # 下一輪重新開始，不跟上一輪的內容比對去重
                     self._flush_transcript()
 
     def _on_transcript(self, speaker: str, tr):
@@ -144,6 +158,18 @@ class CallBridge:
         self._say[speaker] += tr.text
         if tr.finished:
             self._write_line(speaker)
+
+    def _on_interim(self, tr):
+        """即時顯示「Gemini 現在聽到什麼」——證明音訊真的送達且正在被辨識，只印不落檔。
+
+        這是跟 input_transcription 分開的欄位，官方沒說是累加 delta 還是每次给目前
+        最佳猜測（會被之後的音訊修正），所以原樣印，不嘗試累加；只用內容變了沒去重，
+        避免同一句沒進展時洗版。正式逐字稿以 _on_transcript 的 finished 版本為準。
+        """
+        if tr is None or not tr.text or tr.text == self._last_interim:
+            return
+        self._last_interim = tr.text
+        log.info('👂 %s', tr.text)
 
     def _flush_transcript(self):
         """回合結束（或掛斷）時把還沒收尾的殘句寫掉，避免最後一句消失。"""

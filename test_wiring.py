@@ -21,6 +21,29 @@ class FakeCall:
         self.frames.append((chat_id, device, data))
 
 
+class FakeSession:
+    """只給 feed() 測試用；不需要真的回應什麼。"""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send_realtime_input(self, **kwargs):
+        self.sent.append(kwargs)
+
+
+class _capture_log:
+    """暫時接管 main.log.info，收集訊息文字，離開時還原。"""
+
+    def __enter__(self):
+        self.messages = []
+        self._orig = main.log.info
+        main.log.info = lambda msg, *a: self.messages.append(msg % a if a else msg)
+        return self.messages
+
+    def __exit__(self, *exc):
+        main.log.info = self._orig
+
+
 def test_stream_shapes():
     """play/record 用的 stream 物件建得起來 = pytgcalls 型別簽名沒接錯。"""
     from pytgcalls.types import ExternalMedia, MediaStream, RecordStream
@@ -113,6 +136,49 @@ def test_transcript_joins_chunks_and_labels_both_sides(tmp='transcripts/_test'):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_mic_indicator_fires_once_per_speech_segment():
+    """『聽到你講話了』的提示要在靜音→有聲的邊緣印一次，不是每個 20ms frame 都印
+    （不然洗版反而看不出是不是真的有訊號），且不必等 Gemini session 就緒。
+    """
+    silence = b'\x00\x00' * 800
+    speech = b'\x00\x20' * 800
+
+    async def run():
+        bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+        bridge._session = FakeSession()
+        with _capture_log() as logged:
+            for chunk in (speech, speech, silence, speech):  # 兩段話中間隔一次靜音
+                await bridge.feed(chunk)
+        return logged
+
+    logged = asyncio.run(run())
+    mic_logs = [m for m in logged if '🎤' in m]
+    assert len(mic_logs) == 2, f'應在兩次靜音→有聲邊緣各印一次，實際 {len(mic_logs)}：{logged}'
+
+
+def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
+    """『Gemini 聽到什麼』：內容沒變不重印（避免洗版），但新一輪要能重新印——
+    即使新一輪的內容剛好跟上一輪相同，也不該被舊的去重狀態卡住。
+    """
+    class Tr:
+        def __init__(self, text):
+            self.text = text
+
+    bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+
+    with _capture_log() as logged:
+        bridge._on_interim(Tr('你好'))
+        bridge._on_interim(Tr('你好'))    # 內容沒變，不該重印
+        bridge._on_interim(Tr('你好嗎'))  # 變了，要印
+    assert len(logged) == 2, f'去重沒生效：{logged}'
+    assert bridge._last_interim == '你好嗎'
+
+    bridge._last_interim = ''  # main.py 在 turn_complete 時會做這件事
+    with _capture_log() as logged:
+        bridge._on_interim(Tr('你好嗎'))  # 跟上一輪巧合相同，但重置過了要能再印
+    assert len(logged) == 1, '重置後應該能再印一次，不能被上一輪的內容卡住'
+
+
 if __name__ == '__main__':
     test_transcript_joins_chunks_and_labels_both_sides()
     test_stream_shapes()
@@ -120,4 +186,6 @@ if __name__ == '__main__':
     test_barge_in_drops_pending()
     test_rms_separates_speech_from_silence()
     test_latency_only_counted_after_real_speech()
+    test_mic_indicator_fires_once_per_speech_segment()
+    test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')
