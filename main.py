@@ -52,10 +52,17 @@ SYSTEM_PROMPT = os.getenv(
     'SYSTEM_PROMPT',
     '你是一個親切的業務助理，正在跟客戶講電話。用口語的繁體中文，簡短回應，一次不要超過三句話。',
 )
+VOICE_NAME = os.getenv('VOICE_NAME', '')  # 空字串 = 用模型預設；哪些名字能用跑 voice_sample.py
+
 LIVE_CONFIG = {
     'response_modalities': ['AUDIO'],
     'system_instruction': SYSTEM_PROMPT,
-    'speech_config': gt.SpeechConfig(language_code=os.getenv('VOICE_LANG', 'cmn-CN')),
+    'speech_config': gt.SpeechConfig(
+        language_code=os.getenv('VOICE_LANG', 'cmn-CN'),
+        voice_config=gt.VoiceConfig(
+            prebuilt_voice_config=gt.PrebuiltVoiceConfig(voice_name=VOICE_NAME),
+        ) if VOICE_NAME else None,
+    ),
     # 雙側逐字稿：對方講的（input）與 AI 講的（output）都要，Gemini 順手就給，不用另外接 ASR
     'input_audio_transcription': gt.AudioTranscriptionConfig(),
     'output_audio_transcription': gt.AudioTranscriptionConfig(),

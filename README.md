@@ -129,6 +129,36 @@ sequenceDiagram
 | 重取樣 | 沒有。錄音直接設 16k mono、上行直接設 24k mono，讓 ntgcalls 去對規格 |
 | 插話 | Gemini 回 `interrupted` 就清掉待播佇列 |
 
+## 客製人設與聲音
+
+三個獨立的旋鈕，分開調：
+
+| 旋鈕 | 在哪 | 管什麼 |
+|---|---|---|
+| `SYSTEM_PROMPT` | `.env` | 人設、口氣、講話風格、遇到殺價/拒絕怎麼回 |
+| `VOICE_NAME` | `.env` | 音色（男聲/女聲/年齡感）。留空=模型預設 |
+| `VOICE_LANG` | `.env` | 語言與腔調（`cmn-CN` 中文、`yue-HK` 粵語、`en-US` 英文…） |
+
+音色不要用猜的，先聽：
+
+```bash
+uv run voice_sample.py
+```
+
+每個候選聲音各錄一段 `samples/<voice>.wav`（24k mono），並且**印出哪些名字這個模型真的吃** —
+不同模型與區域支援的集合不一樣，跑出來的結果才算數。聽一輪：
+
+```bash
+for f in samples/*.wav; do echo $f; afplay $f; done
+```
+
+換自己的台詞：`uv run voice_sample.py --text "您好，這裡是小林"`，只試特定幾個：
+`uv run voice_sample.py Kore Puck`。
+
+口氣是靠 `SYSTEM_PROMPT` 而不是靠音色 — 同一個音色寫「講話慢、有耐心、多用問句」跟
+寫「乾脆俐落、直接報價」聽起來會是兩個人。要對齊 likochat 的 AI 員工人設，
+把 `agent_profile` 那套 persona 文字貼進來即可。
+
 ## 逐字稿
 
 雙側都有，開箱即用 — Gemini Live 的 `input_audio_transcription` / `output_audio_transcription`

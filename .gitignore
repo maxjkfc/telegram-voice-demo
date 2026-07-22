@@ -14,3 +14,4 @@ wheels/
 *.session
 *.session-journal
 transcripts/
+samples/
