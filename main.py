@@ -46,6 +46,8 @@ FRAME_BYTES = OUT_RATE * FRAME_MS // 1000 * 2  # 16-bit mono
 # 只給「量延遲」用的土砲止語偵測：真正的 VAD 在 Gemini 那邊，我們不拿這個門檻擋任何東西。
 # 沒有它的話，通話持續送靜音 frame，「對方最後說話的時間」會永遠等於現在，延遲會假性歸零。
 SPEECH_RMS = int(os.getenv('SPEECH_RMS', '500'))  # 16-bit PCM，靜音約 < 500
+# 「停止說話」提示的 debounce：講話中間正常換氣的停頓通常 <400ms，久一點才算真的講完
+STOP_TALKING_DEBOUNCE_S = float(os.getenv('STOP_TALKING_DEBOUNCE_S', '0.4'))
 
 MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-live-preview')
 SYSTEM_PROMPT = os.getenv(
@@ -107,23 +109,36 @@ class CallBridge:
         )
 
     async def feed(self, pcm: bytes):
-        """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音。
+        """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音、不擋任何東西。
 
         RMS 檢查刻意放在 session-ready 檢查之前：純本機事實，跟 Gemini 連上了沒無關，
         這樣連線握手期間開口講話也看得到「有偵測到聲音」，不用等 session 才有回饋。
+
+        「停止說話」那個提示有做 debounce（STOP_TALKING_DEBOUNCE_S）：句子中間正常
+        換氣的短暫停頓不該被當成「講完了」，不然會在使用者根本還在講的時候印出
+        「等 AI 回應中」，比不印還誤導。這個 debounce 只影響 log 要不要印，
+        不影響 _t_speech_end（延遲計算的基準點）——那個仍然是最後一個有聲 frame。
         """
         if _rms(pcm) > SPEECH_RMS:
             self._t_speech_end = time.monotonic()
             if not self._mic_active:
                 self._mic_active = True
                 log.info('🎤 偵測到聲音（本機端，尚未確認送達 Gemini）')
-        else:
+        elif self._mic_active and time.monotonic() - self._t_speech_end > STOP_TALKING_DEBOUNCE_S:
             self._mic_active = False
+            log.info('🔇 沒聲音了，等 AI 回應中…%s', self._expected_wait_hint())
         if self._session is None:
             return
         await self._session.send_realtime_input(
             audio=gt.Blob(data=pcm, mime_type=f'audio/pcm;rate={IN_RATE}'),
         )
+
+    def _expected_wait_hint(self) -> str:
+        """用這通已經量到的歷史數字幫使用者校準「這個等待正不正常」，而不是讓他純猜。"""
+        if not self.samples:
+            return ''
+        p50 = statistics.median(s[0] for s in self.samples) * 1000
+        return f'（這通目前 e2e p50≈{p50:.0f}ms）'
 
     async def _pump(self):
         """Gemini → 佇列。"""

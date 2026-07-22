@@ -136,9 +136,28 @@ def test_transcript_joins_chunks_and_labels_both_sides(tmp='transcripts/_test'):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_mic_indicator_fires_once_per_speech_segment():
-    """『聽到你講話了』的提示要在靜音→有聲的邊緣印一次，不是每個 20ms frame 都印
+def test_mic_indicator_fires_once_on_speech_start():
+    """『聽到你講話了』的提示在靜音→有聲的邊緣印一次，不是每個 20ms frame 都印
     （不然洗版反而看不出是不是真的有訊號），且不必等 Gemini session 就緒。
+    """
+    speech = b'\x00\x20' * 800
+
+    async def run():
+        bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+        bridge._session = FakeSession()
+        with _capture_log() as logged:
+            for _ in range(3):  # 連續講話，不該連印三次
+                await bridge.feed(speech)
+        return logged
+
+    logged = asyncio.run(run())
+    mic_logs = [m for m in logged if '🎤' in m]
+    assert len(mic_logs) == 1, f'連續講話只該印一次：{logged}'
+
+
+def test_stop_indicator_debounces_brief_pause_but_not_real_stop():
+    """句子中間換氣的短暫停頓不該被當成『講完了』——那樣會在使用者還在講的時候
+    印出『等 AI 回應中』，比不印還誤導。真的停夠久才印🔇，且下次開口要能重印🎤。
     """
     silence = b'\x00\x00' * 800
     speech = b'\x00\x20' * 800
@@ -146,14 +165,33 @@ def test_mic_indicator_fires_once_per_speech_segment():
     async def run():
         bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
         bridge._session = FakeSession()
-        with _capture_log() as logged:
-            for chunk in (speech, speech, silence, speech):  # 兩段話中間隔一次靜音
-                await bridge.feed(chunk)
-        return logged
 
-    logged = asyncio.run(run())
-    mic_logs = [m for m in logged if '🎤' in m]
-    assert len(mic_logs) == 2, f'應在兩次靜音→有聲邊緣各印一次，實際 {len(mic_logs)}：{logged}'
+        with _capture_log() as brief:
+            await bridge.feed(speech)     # 開始講話 → 🎤
+            await bridge.feed(silence)    # 換氣，時間上遠低於 debounce 門檻
+            await bridge.feed(speech)     # 馬上接著講 → 不該再印 🎤，也不該印 🔇
+
+        with _capture_log() as real_stop:
+            bridge._t_speech_end -= main.STOP_TALKING_DEBOUNCE_S + 0.05  # 模擬真的停久了
+            await bridge.feed(silence)    # 這次要判定「真的講完了」→ 🔇
+            await bridge.feed(speech)     # 再開口 → 重新印 🎤
+
+        return brief, real_stop
+
+    brief, real_stop = asyncio.run(run())
+    assert sum('🎤' in m for m in brief) == 1, f'短暫停頓不該重新觸發 🎤：{brief}'
+    assert not any('🔇' in m for m in brief), f'短暫停頓不該印 🔇：{brief}'
+    assert sum('🔇' in m for m in real_stop) == 1, f'真的停了要印一次 🔇：{real_stop}'
+    assert sum('🎤' in m for m in real_stop) == 1, f'再開口要重新印 🎤：{real_stop}'
+
+
+def test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty():
+    """沒有歷史數字就不要瞎掰；有的話用中位數幫使用者校準這次等待正不正常。"""
+    bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+    assert bridge._expected_wait_hint() == ''
+    bridge.samples = [(0.8, 0.7), (1.0, 0.9)]
+    hint = bridge._expected_wait_hint()
+    assert '900ms' in hint, f'p50 應為 900ms：{hint}'
 
 
 def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
@@ -186,6 +224,8 @@ if __name__ == '__main__':
     test_barge_in_drops_pending()
     test_rms_separates_speech_from_silence()
     test_latency_only_counted_after_real_speech()
-    test_mic_indicator_fires_once_per_speech_segment()
+    test_mic_indicator_fires_once_on_speech_start()
+    test_stop_indicator_debounces_brief_pause_but_not_real_stop()
+    test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty()
     test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')
