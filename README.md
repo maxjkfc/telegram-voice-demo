@@ -29,8 +29,94 @@ uv run test_wiring.py
 
 ## 架構
 
+### 資料流
+
+```mermaid
+flowchart LR
+    subgraph phone["對方手機"]
+        mic["麥克風"]
+        spk["聽筒"]
+    end
+
+    subgraph tg["Telegram"]
+        mtproto["MTProto<br/>訊令：撥號 / 接聽 / 掛斷"]
+        webrtc["WebRTC<br/>音訊通道（E2E 加密）"]
+    end
+
+    subgraph demo["voice-demo 行程"]
+        pyro["Pyrogram<br/>持有 session"]
+        ntg["NTgCalls (C++)<br/>編解碼 / 重取樣 / 抗抖動"]
+        handler["on_frames handler<br/>+ RMS 止語偵測（量測用）"]
+        writer["_writer<br/>切 20ms frame、實時節拍"]
+        queue(["待播佇列"])
+    end
+
+    gem["Gemini Live<br/>ASR + 推論 + TTS<br/>單一 websocket"]
+
+    mic -->|"Opus"| webrtc
+    webrtc -->|"16k PCM mono"| ntg
+    ntg -->|"StreamFrames<br/>Direction.INCOMING"| handler
+    handler -->|"send_realtime_input"| gem
+    gem -->|"24k PCM mono"| queue
+    queue --> writer
+    writer -->|"send_frame<br/>Device.MICROPHONE<br/>960 bytes / 20ms"| ntg
+    ntg -->|"Opus"| webrtc
+    webrtc --> spk
+
+    pyro -.->|"共用同一條連線"| mtproto
+    pyro -.->|"PyTgCalls(app)"| ntg
+    gem -.->|"interrupted<br/>（對方插話）"| queue
+
+    classDef ours fill:#dbeafe,stroke:#2563eb
+    classDef ext fill:#f1f5f9,stroke:#64748b
+    class handler,writer,queue,pyro,ntg ours
+    class mic,spk,mtproto,webrtc,gem ext
 ```
-TG 通話 ──16k PCM──> pytgcalls(record) ──> Gemini Live ──24k PCM──> pytgcalls(send_frame) ──> TG 通話
+
+實線是聲音，虛線是控制訊號。藍色是我們自己的行程，灰色是外部。
+
+### 一通通話的時序（延遲怎麼累加）
+
+```mermaid
+sequenceDiagram
+    participant P as 對方
+    participant TG as Telegram
+    participant D as voice-demo
+    participant G as Gemini Live
+
+    P->>TG: 撥出語音通話
+    TG->>D: INCOMING_CALL
+    D->>G: 開 websocket（一通一個 session）
+    D->>TG: play(ExternalMedia.AUDIO) 開上行
+    D->>TG: record(RecordStream) 開下行
+    Note over P,D: 通話建立
+
+    loop 對方講話中
+        P->>TG: 語音
+        TG->>D: StreamFrames（16k PCM）
+        D->>G: send_realtime_input
+        Note right of D: RMS > 門檻 → 更新「止語時間」
+    end
+
+    Note over G: VAD 判定講完 → 開始生成
+    G-->>D: 第一個音訊 byte
+    Note right of D: gemini 段延遲結算
+    D->>TG: send_frame（第一個 20ms）
+    Note right of D: e2e 延遲結算 → log
+    loop 剩餘回覆
+        G-->>D: 音訊 chunk
+        D->>TG: send_frame × N
+    end
+    TG->>P: AI 的聲音
+
+    opt 對方中途插話
+        G-->>D: interrupted
+        Note right of D: 清空待播佇列，立刻噤聲
+    end
+
+    P->>TG: 掛斷
+    TG->>D: LEFT_CALL
+    Note right of D: 報本通 p50 / max / underrun
 ```
 
 | 環節 | 做法 |
