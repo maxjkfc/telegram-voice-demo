@@ -172,6 +172,18 @@ class CallBridge:
         self._tasks.clear()
 
 
+def build_gemini_client() -> genai.Client:
+    """有 GEMINI_API_KEY 走 AI Studio；沒有就走 Vertex（吃 GOOGLE_CLOUD_PROJECT + ADC）。
+
+    ai-agent 那邊兩種都可能，這裡不猜，照環境變數決定。
+    """
+    if key := os.getenv('GEMINI_API_KEY'):
+        return genai.Client(api_key=key)
+    if os.getenv('GOOGLE_CLOUD_PROJECT'):
+        return genai.Client(vertexai=True)
+    raise SystemExit('缺 GEMINI_API_KEY（AI Studio）或 GOOGLE_CLOUD_PROJECT（Vertex），見 README')
+
+
 def _rms(pcm: bytes) -> float:
     """16-bit mono PCM 的音量。ponytail: 沒有做 DC offset 補償，量測用途夠了。"""
     samples = array('h')
@@ -188,7 +200,7 @@ app = Client(
     api_hash=os.getenv('TG_API_HASH', ''),
 )
 call_py = PyTgCalls(app)
-gemini = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
+gemini = build_gemini_client()
 
 
 async def open_call(chat_id: int) -> CallBridge:

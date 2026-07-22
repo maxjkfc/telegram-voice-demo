@@ -14,10 +14,13 @@ import time
 import wave
 
 from dotenv import load_dotenv
-from google import genai
 from google.genai import types as gt
 
 load_dotenv()
+# main.py 在 import 時就會建 Pyrogram client；這支不碰 TG，給假值讓它建得起來就好
+os.environ.setdefault('TG_API_ID', '1')
+os.environ.setdefault('TG_API_HASH', 'x')
+import main as main_mod  # noqa: E402
 
 IN_RATE = 16_000
 ROUNDS = int(os.getenv('PROBE_ROUNDS', '5'))
@@ -68,10 +71,8 @@ async def one_round(session, audio: bytes | None, prompt: str) -> tuple[float, f
 
 
 async def main():
-    if not os.getenv('GEMINI_API_KEY'):
-        sys.exit('缺 GEMINI_API_KEY，先 cp .env.example .env 並填入')
     audio = load_wav(sys.argv[1]) if len(sys.argv) > 1 else None
-    client = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
+    client = main_mod.build_gemini_client()
 
     firsts, totals = [], []
     async with client.aio.live.connect(model=MODEL, config=CONFIG) as session:
