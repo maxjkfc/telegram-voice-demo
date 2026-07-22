@@ -104,9 +104,16 @@ class CallBridge:
         await self._ready.wait()
 
     async def greet(self, text: str = '（通話已接通）請先跟對方打招呼。'):
-        await self._session.send_client_content(
-            turns=gt.Content(role='user', parts=[gt.Part(text=text)]), turn_complete=True,
-        )
+        """讓 AI 先開口。
+
+        故意用 send_realtime_input(text=...) 而不是 send_client_content()：後者官方文件
+        對 gemini-3.1-flash-live-preview 這代模型明講是拿來 seed 對話開場的歷史脈絡，
+        不是拿來觸發「現在講一句話」；混用曾經觀察到「AI 開場講完之後，後續麥克風的
+        realtime audio 完全沒有任何回應」——連 interim transcription 都沒有，不是慢，
+        是整條沒動。send_realtime_input 跟麥克風音訊走同一種「即時輸入」語意，不會
+        讓 session 的 turn 狀態卡住。
+        """
+        await self._session.send_realtime_input(text=text)
 
     async def feed(self, pcm: bytes):
         """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音、不擋任何東西。

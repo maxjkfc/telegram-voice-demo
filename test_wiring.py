@@ -194,6 +194,22 @@ def test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty():
     assert '900ms' in hint, f'p50 應為 900ms：{hint}'
 
 
+def test_greet_uses_realtime_input_not_client_content():
+    """greet() 曾經用 send_client_content()——實測發現開場講完之後，麥克風的
+    realtime audio 完全沒有任何回應（連 interim transcription 都沒有）。改用
+    send_realtime_input(text=...) 才跟麥克風音訊走同一種語意，不會卡住 session。
+    這條測試釘住這個選擇，避免以後又改回去。
+    """
+    bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+    bridge._session = FakeSession()
+    assert not hasattr(bridge._session, 'send_client_content'), (
+        'FakeSession 故意不實作 send_client_content：如果 greet() 又呼叫它，這裡會用'
+        ' AttributeError 炸掉，比呼叫到真的存在但語意錯誤的方法更早抓到問題'
+    )
+    asyncio.run(bridge.greet('你好'))
+    assert bridge._session.sent == [{'text': '你好'}], bridge._session.sent
+
+
 def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
     """『Gemini 聽到什麼』：內容沒變不重印（避免洗版），但新一輪要能重新印——
     即使新一輪的內容剛好跟上一輪相同，也不該被舊的去重狀態卡住。
@@ -227,5 +243,6 @@ if __name__ == '__main__':
     test_mic_indicator_fires_once_on_speech_start()
     test_stop_indicator_debounces_brief_pause_but_not_real_stop()
     test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty()
+    test_greet_uses_realtime_input_not_client_content()
     test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')
