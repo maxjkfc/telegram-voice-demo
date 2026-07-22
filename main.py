@@ -8,12 +8,15 @@
     uv run main.py call @someone  # 主動撥出，AI 先開口
 """
 import asyncio
+import json
 import logging
 import os
 import statistics
 import sys
 import time
 from array import array
+from datetime import datetime
+from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
@@ -53,7 +56,11 @@ LIVE_CONFIG = {
     'response_modalities': ['AUDIO'],
     'system_instruction': SYSTEM_PROMPT,
     'speech_config': gt.SpeechConfig(language_code=os.getenv('VOICE_LANG', 'cmn-CN')),
+    # 雙側逐字稿：對方講的（input）與 AI 講的（output）都要，Gemini 順手就給，不用另外接 ASR
+    'input_audio_transcription': gt.AudioTranscriptionConfig(),
+    'output_audio_transcription': gt.AudioTranscriptionConfig(),
 }
+TRANSCRIPT_DIR = Path(os.getenv('TRANSCRIPT_DIR', 'transcripts'))
 
 
 class CallBridge:
@@ -74,6 +81,11 @@ class CallBridge:
         self._turn_live = False    # 這回合是否已經記過（避免整段回覆每個 chunk 都記）
         self._underruns = 0        # 回合中佇列見底次數 = 播出去會斷斷續續
         self.samples: list[tuple[float, float]] = []  # (e2e, gemini) 每回合一筆
+        # 逐字稿：Gemini 是一小段一小段回，湊到 finished 才算一句
+        self._say: dict[str, str] = {'customer': '', 'ai': ''}
+        self.transcript_path = TRANSCRIPT_DIR / (
+            f'{datetime.now():%Y%m%d-%H%M%S}-{chat_id}.jsonl'
+        )
 
     async def start(self):
         self._tasks = [asyncio.create_task(self._pump()), asyncio.create_task(self._writer())]
@@ -106,6 +118,9 @@ class CallBridge:
                     self._drain()  # 對方插話：丟掉還沒播出去的舊回覆
                     self._turn_live = False
                     log.info('barge-in，清空待播音訊')
+                if sc:
+                    self._on_transcript('customer', sc.input_transcription)
+                    self._on_transcript('ai', sc.output_transcription)
                 if data := msg.data:
                     if not self._turn_live:
                         self._turn_live = True
@@ -113,6 +128,37 @@ class CallBridge:
                     await self._out.put(data)
                 if sc and (sc.turn_complete or sc.generation_complete):
                     self._turn_live = False
+                    self._flush_transcript()
+
+    def _on_transcript(self, speaker: str, tr):
+        """逐字稿分段累積；Gemini 標 finished 才落一句。"""
+        if tr is None or not tr.text:
+            return
+        self._say[speaker] += tr.text
+        if tr.finished:
+            self._write_line(speaker)
+
+    def _flush_transcript(self):
+        """回合結束（或掛斷）時把還沒收尾的殘句寫掉，避免最後一句消失。"""
+        for speaker in self._say:
+            self._write_line(speaker)
+
+    def _write_line(self, speaker: str):
+        text = self._say[speaker].strip()
+        self._say[speaker] = ''
+        if not text:
+            return
+        row = {
+            'ts': datetime.now().isoformat(timespec='seconds'),
+            'chat_id': self.chat_id,
+            'speaker': speaker,
+            'text': text,
+        }
+        # ponytail: 同步寫檔。一通通話一秒鐘寫不到幾行，不值得為它拉 aiofiles。
+        self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.transcript_path.open('a', encoding='utf-8') as f:
+            f.write(json.dumps(row, ensure_ascii=False) + '\n')
+        log.info('[%s] %s', '客戶' if speaker == 'customer' else 'AI', text)
 
     def _drain(self):
         self._buf.clear()
@@ -166,6 +212,9 @@ class CallBridge:
         )
 
     async def close(self):
+        self._flush_transcript()
+        if self.transcript_path.exists():
+            log.info('逐字稿：%s', self.transcript_path)
         self.report()
         for t in self._tasks:
             t.cancel()

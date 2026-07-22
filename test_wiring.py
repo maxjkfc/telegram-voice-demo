@@ -85,7 +85,36 @@ def test_latency_only_counted_after_real_speech():
     assert bridge._t_llm_first == 0.0, '沒歸零的話同一回合會重複記'
 
 
+def test_transcript_joins_chunks_and_labels_both_sides(tmp='transcripts/_test'):
+    """逐字稿是分段來的：湊到 finished 才算一句，兩側要分得開，殘句不能丟。"""
+    import json
+    import shutil
+    from pathlib import Path
+
+    class Tr:
+        def __init__(self, text, finished=False):
+            self.text, self.finished = text, finished
+
+    shutil.rmtree(tmp, ignore_errors=True)
+    main.TRANSCRIPT_DIR = Path(tmp)
+    bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+    bridge.transcript_path = Path(tmp) / 'x.jsonl'
+
+    bridge._on_transcript('customer', Tr('你們現在'))
+    bridge._on_transcript('customer', Tr('有什麼優惠？', finished=True))
+    bridge._on_transcript('ai', Tr('這個月方案打八折。', finished=True))
+    bridge._on_transcript('customer', Tr('那我再想想'))  # 沒 finished，掛斷時要補寫
+    bridge._flush_transcript()
+
+    rows = [json.loads(x) for x in bridge.transcript_path.read_text('utf-8').splitlines()]
+    assert [r['speaker'] for r in rows] == ['customer', 'ai', 'customer'], rows
+    assert rows[0]['text'] == '你們現在有什麼優惠？', f'分段沒接起來：{rows[0]["text"]}'
+    assert rows[2]['text'] == '那我再想想', '殘句被吃掉了'
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
+    test_transcript_joins_chunks_and_labels_both_sides()
     test_stream_shapes()
     test_writer_frames()
     test_barge_in_drops_pending()

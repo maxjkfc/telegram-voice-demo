@@ -13,3 +13,4 @@ wheels/
 .env
 *.session
 *.session-journal
+transcripts/

@@ -129,6 +129,24 @@ sequenceDiagram
 | 重取樣 | 沒有。錄音直接設 16k mono、上行直接設 24k mono，讓 ntgcalls 去對規格 |
 | 插話 | Gemini 回 `interrupted` 就清掉待播佇列 |
 
+## 逐字稿
+
+雙側都有，開箱即用 — Gemini Live 的 `input_audio_transcription` / `output_audio_transcription`
+順手就給，不用另外接一套 ASR，也不會多一份延遲（逐字稿跟音訊是分開的訊息流，
+不擋播放）。
+
+每通一個檔：`transcripts/<日期時間>-<chat_id>.jsonl`，一行一句：
+
+```json
+{"ts": "2026-07-22T14:03:11", "chat_id": 12345678, "speaker": "customer", "text": "你們現在有什麼優惠？"}
+{"ts": "2026-07-22T14:03:14", "chat_id": 12345678, "speaker": "ai", "text": "這個月方案打八折。"}
+```
+
+同時會 log 到終端機，邊聽邊看得到。
+
+實作上要注意的兩件事，都有測試守著：逐字稿是**分段**送來的，湊到 `finished` 才算一句；
+掛斷時殘句要補寫，否則最後一句會消失。
+
 ## 量延遲
 
 兩段分開量，因為兩段的解法完全不同。
