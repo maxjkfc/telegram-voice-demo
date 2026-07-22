@@ -1,0 +1,90 @@
+# voice-demo — TG 語音通話 × AI 即時語音
+
+驗證一件事：**用 TG 個人帳號接一通語音通話，讓 AI 即時聽並即時講**。
+只是 demo，跟 likochat 主線服務無關，不共用 session、不進 DB。
+
+## 怎麼跑
+
+```bash
+cp .env.example .env   # 填 TG_API_ID / TG_API_HASH / GEMINI_API_KEY
+```
+
+第一次要登入 TG（會問手機號 + 驗證碼），登完會產生 `voice_demo.session`：
+
+```bash
+uv run main.py
+```
+
+然後從另一支手機打語音通話進來，會自動接聽並開始對話。反過來主動撥出：
+
+```bash
+uv run main.py call @someone
+```
+
+自檢（不需要 TG 帳號、不需要有人接電話）：
+
+```bash
+uv run test_wiring.py
+```
+
+## 架構
+
+```
+TG 通話 ──16k PCM──> pytgcalls(record) ──> Gemini Live ──24k PCM──> pytgcalls(send_frame) ──> TG 通話
+```
+
+| 環節 | 做法 |
+|---|---|
+| 通話收發 | PyTgCalls + NTgCalls（WebRTC）。Pyrogram 只出 MTProto 訊令，音訊層它沒有 |
+| 接聽 | `play(chat_id, MediaStream(ExternalMedia.AUDIO))` 開上行，`record(chat_id, RecordStream(audio=True))` 開下行 |
+| 收音 | `stream_frame(directions=INCOMING)` handler，直接拿 raw PCM |
+| 送音 | `send_frame(chat_id, Device.MICROPHONE, pcm)`，切 20ms frame 依實時節奏送 |
+| AI | Gemini Live（audio-in / audio-out 單一 websocket），不接 STT/TTS |
+| 重取樣 | 沒有。錄音直接設 16k mono、上行直接設 24k mono，讓 ntgcalls 去對規格 |
+| 插話 | Gemini 回 `interrupted` 就清掉待播佇列 |
+
+## 量延遲
+
+兩段分開量，因為兩段的解法完全不同。
+
+**AI 那段**（不用 TG、不用有人接電話，填好 `GEMINI_API_KEY` 就能跑）：
+
+```bash
+uv run latency_probe.py
+```
+
+會跑 5 回合，報「首個音訊 byte」的 p50/max — 這個數字決定通話聽起來卡不卡。
+有 16k mono wav 的話 `uv run latency_probe.py voice.wav`，會多量到語音辨識那段。
+
+**端到端**：`main.py` 每個回合自動 log，通話結束報 p50/max：
+
+```
+延遲 e2e=842ms（止語→第一個回應 frame）｜gemini=780ms｜本地佇列=62ms｜underrun=0
+本通統計 6 回合｜e2e p50=810ms max=1120ms｜gemini p50=750ms max=1040ms｜underrun=0
+```
+
+- `e2e` — 對方停止說話 → 第一個回應 frame 真的送進通話。這是使用者實際感受到的沉默長度。
+- `gemini` — 其中屬於模型的部分（ASR + 推論 + TTS 首字）。通常佔九成以上。
+- `本地佇列` — 我們自己的緩衝與 20ms 節拍開銷。這段大到有感就是我們寫壞了。
+- `underrun` — 回合播到一半佇列見底的次數。不是 0 表示對方會聽到斷句。
+
+「止語」是用 RMS 門檻（`SPEECH_RMS`，預設 500）土砲判的，**只**用來當量測基準點，
+不拿來擋任何東西 — 真正的 VAD 在 Gemini 端。沒有它的話通話持續送靜音 frame，
+「對方最後說話的時間」會永遠等於現在，延遲就假性歸零了。
+
+判讀基準：**1 秒以內**堪用，**1.5 秒以上**對方會開始搶話。
+數字爛的時候先看是 `gemini` 還是 `本地佇列` 大 — 前者只能換模型/換區域，後者是我們的 bug。
+
+## 刻意沒做
+
+- 沒有多通話併發測試 — demo 一次一通就夠。
+- 沒有錄音存檔、沒有逐字稿落庫 — 要看效果先用耳朵。
+- 沒有重連/斷線續播 — 掉線就重打。
+- 沒有 function calling（查 KB、查優惠）— 先確認語音迴圈本身通不通。
+
+## 已知風險（要移植到 tg-gateway 前必須先解）
+
+1. **延遲**：Gemini Live 端到端要在 1 秒內才算能聽；實際數字要現場量。
+2. **副本綁定**：通話是長連線，必須釘在持有 session 的那個副本上；tg-gateway 現在的 DB-owner 機制沒有涵蓋通話。
+3. **封號**：主動撥打陌生號碼比發訊息更容易被檢舉。
+4. **原生依賴**：NTgCalls 是原生 binary，wheel 只到 CPython 3.13，本專案固定 3.12。

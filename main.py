@@ -1,0 +1,245 @@
+"""TG 一對一語音通話 × Gemini Live 即時語音對話 demo。
+
+流程：TG 通話音訊 (16k PCM) → Gemini Live → 回覆音訊 (24k PCM) → 打回通話。
+中間不做 STT/TTS，Gemini Live 本身就是 audio-in/audio-out。
+
+用法：
+    uv run main.py                # 待機，有人打進來就自動接
+    uv run main.py call @someone  # 主動撥出，AI 先開口
+"""
+import asyncio
+import logging
+import os
+import statistics
+import sys
+import time
+from array import array
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types as gt
+from pyrogram import Client
+from pytgcalls import PyTgCalls
+from pytgcalls import filters as fl
+from pytgcalls.types import CallConfig
+from pytgcalls.types import ChatUpdate
+from pytgcalls.types import Device
+from pytgcalls.types import Direction
+from pytgcalls.types import ExternalMedia
+from pytgcalls.types import MediaStream
+from pytgcalls.types import RecordStream
+from pytgcalls.types import StreamFrames
+from pytgcalls.types.raw import AudioParameters
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+log = logging.getLogger('voice-demo')
+
+IN_RATE = 16_000    # Gemini Live 吃的取樣率；直接叫 ntgcalls 錄成這個規格，省掉重取樣
+OUT_RATE = 24_000   # Gemini Live 吐出來的取樣率；通話上行也設成一樣，同上
+FRAME_MS = 20
+FRAME_BYTES = OUT_RATE * FRAME_MS // 1000 * 2  # 16-bit mono
+
+# 只給「量延遲」用的土砲止語偵測：真正的 VAD 在 Gemini 那邊，我們不拿這個門檻擋任何東西。
+# 沒有它的話，通話持續送靜音 frame，「對方最後說話的時間」會永遠等於現在，延遲會假性歸零。
+SPEECH_RMS = int(os.getenv('SPEECH_RMS', '500'))  # 16-bit PCM，靜音約 < 500
+
+MODEL = os.getenv('GEMINI_MODEL', 'gemini-live-2.5-flash-preview')
+SYSTEM_PROMPT = os.getenv(
+    'SYSTEM_PROMPT',
+    '你是一個親切的業務助理，正在跟客戶講電話。用口語的繁體中文，簡短回應，一次不要超過三句話。',
+)
+LIVE_CONFIG = {
+    'response_modalities': ['AUDIO'],
+    'system_instruction': SYSTEM_PROMPT,
+    'speech_config': gt.SpeechConfig(language_code=os.getenv('VOICE_LANG', 'cmn-CN')),
+}
+
+
+class CallBridge:
+    """一通通話 ↔ 一個 Gemini Live session。"""
+
+    def __init__(self, call_py: PyTgCalls, gemini: genai.Client, chat_id: int):
+        self.call_py = call_py
+        self.gemini = gemini
+        self.chat_id = chat_id
+        self._out: asyncio.Queue[bytes] = asyncio.Queue()
+        self._buf = bytearray()
+        self._session = None
+        self._ready = asyncio.Event()
+        self._tasks: list[asyncio.Task] = []
+        # 延遲量測狀態
+        self._t_speech_end = 0.0   # 對方最後一個「有聲」frame 的時間
+        self._t_llm_first = 0.0    # 這回合收到的第一個音訊 byte
+        self._turn_live = False    # 這回合是否已經記過（避免整段回覆每個 chunk 都記）
+        self._underruns = 0        # 回合中佇列見底次數 = 播出去會斷斷續續
+        self.samples: list[tuple[float, float]] = []  # (e2e, gemini) 每回合一筆
+
+    async def start(self):
+        self._tasks = [asyncio.create_task(self._pump()), asyncio.create_task(self._writer())]
+        await self._ready.wait()
+
+    async def greet(self, text: str = '（通話已接通）請先跟對方打招呼。'):
+        await self._session.send_client_content(
+            turns=gt.Content(role='user', parts=[gt.Part(text=text)]), turn_complete=True,
+        )
+
+    async def feed(self, pcm: bytes):
+        """通話收到的音訊丟給 Gemini。VAD 由 Gemini 端做，我們不判斷靜音。"""
+        if self._session is None:
+            return
+        if _rms(pcm) > SPEECH_RMS:
+            self._t_speech_end = time.monotonic()
+        await self._session.send_realtime_input(
+            audio=gt.Blob(data=pcm, mime_type=f'audio/pcm;rate={IN_RATE}'),
+        )
+
+    async def _pump(self):
+        """Gemini → 佇列。"""
+        async with self.gemini.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
+            self._session = session
+            self._ready.set()
+            log.info('Gemini Live 已連線 chat_id=%s', self.chat_id)
+            async for msg in session.receive():
+                sc = msg.server_content
+                if sc and sc.interrupted:
+                    self._drain()  # 對方插話：丟掉還沒播出去的舊回覆
+                    self._turn_live = False
+                    log.info('barge-in，清空待播音訊')
+                if data := msg.data:
+                    if not self._turn_live:
+                        self._turn_live = True
+                        self._t_llm_first = time.monotonic()
+                    await self._out.put(data)
+                if sc and (sc.turn_complete or sc.generation_complete):
+                    self._turn_live = False
+
+    def _drain(self):
+        self._buf.clear()
+        while not self._out.empty():
+            self._out.get_nowait()
+
+    async def _writer(self):
+        """佇列 → 通話，切成 20ms frame 依實時節奏送出。
+
+        ponytail: 用 sleep 做土法節拍，沒有補償 drift。真的聽出飄移再換 monotonic 排程。
+        """
+        while True:
+            try:
+                self._buf += await asyncio.wait_for(self._out.get(), timeout=FRAME_MS / 1000)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+            while len(self._buf) >= FRAME_BYTES:
+                frame = bytes(self._buf[:FRAME_BYTES])
+                del self._buf[:FRAME_BYTES]
+                await self.call_py.send_frame(self.chat_id, Device.MICROPHONE, frame)
+                if self._t_llm_first:
+                    self._record_latency()
+                await asyncio.sleep(FRAME_MS / 1000)
+            if self._turn_live and len(self._buf) < FRAME_BYTES:
+                self._underruns += 1  # Gemini 供音跟不上播放 → 對方會聽到斷句
+
+    def _record_latency(self):
+        """這回合第一個 frame 真的送進通話了，結算一次端到端延遲。"""
+        now = time.monotonic()
+        gemini = self._t_llm_first - self._t_speech_end
+        e2e = now - self._t_speech_end
+        self._t_llm_first = 0.0
+        if not self._t_speech_end or gemini < 0:
+            return  # 沒偵測到對方講話（例如 AI 主動開場），這回合不計
+        self.samples.append((e2e, gemini))
+        log.info(
+            '延遲 e2e=%.0fms（止語→第一個回應 frame）｜gemini=%.0fms｜本地佇列=%.0fms｜underrun=%d',
+            e2e * 1000, gemini * 1000, (e2e - gemini) * 1000, self._underruns,
+        )
+
+    def report(self):
+        if not self.samples:
+            log.info('這通沒有可統計的回合')
+            return
+        e2e = [s[0] * 1000 for s in self.samples]
+        gem = [s[1] * 1000 for s in self.samples]
+        log.info(
+            '本通統計 %d 回合｜e2e p50=%.0fms max=%.0fms｜gemini p50=%.0fms max=%.0fms｜underrun=%d',
+            len(e2e), statistics.median(e2e), max(e2e),
+            statistics.median(gem), max(gem), self._underruns,
+        )
+
+    async def close(self):
+        self.report()
+        for t in self._tasks:
+            t.cancel()
+        self._tasks.clear()
+
+
+def _rms(pcm: bytes) -> float:
+    """16-bit mono PCM 的音量。ponytail: 沒有做 DC offset 補償，量測用途夠了。"""
+    samples = array('h')
+    samples.frombytes(pcm[:len(pcm) // 2 * 2])
+    if not samples:
+        return 0.0
+    return (sum(s * s for s in samples) / len(samples)) ** 0.5
+
+
+bridges: dict[int, CallBridge] = {}
+app = Client(
+    os.getenv('TG_SESSION_NAME', 'voice_demo'),
+    api_id=int(os.getenv('TG_API_ID', '0')),
+    api_hash=os.getenv('TG_API_HASH', ''),
+)
+call_py = PyTgCalls(app)
+gemini = genai.Client(api_key=os.getenv('GEMINI_API_KEY'))
+
+
+async def open_call(chat_id: int) -> CallBridge:
+    """接聽或撥出：上行走 external audio，下行錄成 external frame 給我們接。"""
+    bridge = CallBridge(call_py, gemini, chat_id)
+    await bridge.start()
+    bridges[chat_id] = bridge
+    await call_py.play(
+        chat_id,
+        MediaStream(ExternalMedia.AUDIO, audio_parameters=AudioParameters(OUT_RATE, 1)),
+        config=CallConfig(timeout=60),
+    )
+    await call_py.record(
+        chat_id,
+        RecordStream(audio=True, audio_parameters=AudioParameters(IN_RATE, 1)),
+    )
+    log.info('通話已建立 chat_id=%s', chat_id)
+    return bridge
+
+
+@call_py.on_update(fl.chat_update(ChatUpdate.Status.INCOMING_CALL))
+async def on_incoming(_, update: ChatUpdate):
+    log.info('來電 chat_id=%s，接聽中', update.chat_id)
+    await open_call(update.chat_id)
+
+
+@call_py.on_update(fl.chat_update(ChatUpdate.Status.LEFT_CALL))
+async def on_left(_, update: ChatUpdate):
+    log.info('通話結束 chat_id=%s', update.chat_id)
+    if bridge := bridges.pop(update.chat_id, None):
+        await bridge.close()
+
+
+@call_py.on_update(fl.stream_frame(directions=Direction.INCOMING))
+async def on_frames(_, update: StreamFrames):
+    if bridge := bridges.get(update.chat_id):
+        for frame in update.frames:
+            await bridge.feed(frame.frame)
+
+
+async def main():
+    await call_py.start()
+    if len(sys.argv) > 2 and sys.argv[1] == 'call':
+        user = await app.get_users(sys.argv[2])
+        log.info('撥出給 %s (%s)', sys.argv[2], user.id)
+        bridge = await open_call(user.id)
+        await bridge.greet()
+    else:
+        log.info('待機中，等來電…（Ctrl-C 結束）')
+    await asyncio.Event().wait()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

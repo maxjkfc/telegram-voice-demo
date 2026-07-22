@@ -1,0 +1,13 @@
+[project]
+name = "voice-demo"
+version = "0.1.0"
+description = "TG 語音通話 x Gemini Live 即時語音互動 demo"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=2.13.0",
+    "py-tgcalls>=2.3.3",
+    "pyrofork>=2.3.69",
+    "python-dotenv>=1.2.2",
+    "tgcrypto-pyrofork>=1.2.8",
+]
