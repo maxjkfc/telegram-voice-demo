@@ -9,5 +9,6 @@ dependencies = [
     "py-tgcalls>=2.3.3",
     "pyrofork>=2.3.69",
     "python-dotenv>=1.2.2",
+    "sounddevice>=0.5.5",
     "tgcrypto-pyrofork>=1.2.8",
 ]

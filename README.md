@@ -33,6 +33,35 @@ model ID 過期或打錯，不是 key 的問題 — Live 模型改版比一般 G
 [Live API 文件](https://ai.google.dev/gemini-api/docs/live-guide)的程式碼範例抓最新字串，
 不要用舊回答或舊截圖裡的名字。
 
+## 先測 AI，不碰 TG
+
+`main.py` 疊了兩層風險：TG 登入/撥號（帳號、封號、session）疊在 AI 語音迴圈
+（延遲、口氣、會不會鬼打牆）上面。兩層混在一起測，出問題不知道該怪誰。
+
+`local_call.py` 只保留第二層 —— 音訊來源/去處換成本機麥克風/喇叭，中間的
+`CallBridge`（Gemini 連線、逐字稿、延遲量測、插話偵測）是 `main.py` 那一份，
+**一行都沒改**。`LocalSpeaker` 只是一個一樣有 `send_frame()` 的假通話，跟
+`test_wiring.py` 的 `FakeCall` 是同一份合約，只是這次真的把聲音寫進喇叭。
+
+```bash
+uv run local_call.py            # 直接對著麥克風說話
+uv run local_call.py --greet    # AI 先開口，模擬主動撥出接通的瞬間
+```
+
+**務必戴耳機。** 喇叭和麥克風同時開在同一台機器，AI 講話會被自己的麥克風錄進去，
+Gemini 會把那個當成「對方在插話」而觸發 barge-in、清掉自己還沒播完的回覆 ——
+這是聲學回授（acoustic echo），是這個測試方法本身的物理限制，不是程式的 bug，
+換成真的通話（兩支不同裝置）就不會有這個問題。
+
+延遲 log、逐字稿、報告格式全部沿用，不需要另外看。等這條迴圈本身聽起來對了、
+延遲數字滿意了，再處理 `main.py` 那邊登入/撥號要擔的風險。
+
+自檢（純邏輯，不開麥克風/喇叭）：
+
+```bash
+uv run test_local_call.py
+```
+
 ## 架構
 
 ### 資料流
@@ -228,7 +257,7 @@ uv run latency_probe.py
 ## 刻意沒做
 
 - 沒有多通話併發測試 — demo 一次一通就夠。
-- 沒有錄音存檔、沒有逐字稿落庫 — 要看效果先用耳朵。
+- 沒有錄音存檔（逐字稿有，見下方章節；音檔本身沒存）。
 - 沒有重連/斷線續播 — 掉線就重打。
 - 沒有 function calling（查 KB、查優惠）— 先確認語音迴圈本身通不通。
 
