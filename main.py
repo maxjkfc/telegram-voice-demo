@@ -47,7 +47,7 @@ FRAME_BYTES = OUT_RATE * FRAME_MS // 1000 * 2  # 16-bit mono
 # 沒有它的話，通話持續送靜音 frame，「對方最後說話的時間」會永遠等於現在，延遲會假性歸零。
 SPEECH_RMS = int(os.getenv('SPEECH_RMS', '500'))  # 16-bit PCM，靜音約 < 500
 
-MODEL = os.getenv('GEMINI_MODEL', 'gemini-live-2.5-flash-preview')
+MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-live-preview')
 SYSTEM_PROMPT = os.getenv(
     'SYSTEM_PROMPT',
     '你是一個親切的業務助理，正在跟客戶講電話。用口語的繁體中文，簡短回應，一次不要超過三句話。',

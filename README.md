@@ -27,6 +27,12 @@ uv run main.py call @someone
 uv run test_wiring.py
 ```
 
+**`GEMINI_MODEL` 常見錯誤**：`models/xxx is not found for API version v1beta` 代表
+model ID 過期或打錯，不是 key 的問題 — Live 模型改版比一般 Gemini 模型頻繁。
+目前預設 `gemini-3.1-flash-live-preview`；卡住時去
+[Live API 文件](https://ai.google.dev/gemini-api/docs/live-guide)的程式碼範例抓最新字串，
+不要用舊回答或舊截圖裡的名字。
+
 ## 架構
 
 ### 資料流
