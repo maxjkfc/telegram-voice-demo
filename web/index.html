@@ -2,11 +2,17 @@
 <html lang="zh-Hant">
 <head>
 <meta charset="utf-8">
+<meta name="color-scheme" content="light">
 <title>voice-demo — 瀏覽器測試</title>
 <style>
-  body { font-family: -apple-system, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+  /* 明確給顏色，不依賴瀏覽器/系統的深色模式推論——之前沒設，某些瀏覽器會把
+     沒指定顏色的頁面自動反色，變成低對比的深色背景配深灰字，看不清楚。 */
+  body {
+    font-family: -apple-system, sans-serif; max-width: 32rem; margin: 3rem auto;
+    padding: 0 1rem; background: #fff; color: #1a1a1a;
+  }
   button { font-size: 1.1rem; padding: 0.6rem 1.2rem; margin-right: 0.5rem; }
-  #status { margin-top: 1.5rem; color: #555; white-space: pre-line; }
+  #status { margin-top: 1.5rem; color: #333; white-space: pre-line; }
   label { display: block; margin: 1rem 0; }
 </style>
 </head>
