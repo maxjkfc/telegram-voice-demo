@@ -229,6 +229,23 @@ def test_build_gemini_client_prefers_vertex_adc_over_api_key():
     assert not any('AI Studio' in m for m in logged), f'不該選到 API key：{logged}'
 
 
+def test_feed_survives_gemini_closing_session_first():
+    """實測抓到的真 bug：Gemini 自己把 session 關了（一輪對話結束、閒置逾時）之後，
+    麥克風還在送下一塊音訊過來，之前這會讓整個 aiohttp WebSocket handler 直接爆
+    未接住的例外當掉。feed() 要吞掉這個競態，不能讓呼叫端看到例外。
+    """
+    from websockets.exceptions import ConnectionClosedOK
+
+    class ClosedSession:
+        async def send_realtime_input(self, **kwargs):
+            raise ConnectionClosedOK(None, None)
+
+    bridge = main.CallBridge(FakeCall(), gemini=None, chat_id=42)
+    bridge._session = ClosedSession()
+    asyncio.run(bridge.feed(b'\x00\x20' * 800))  # 不該拋例外
+    assert bridge._session is None, 'session 已關閉，該清掉避免下一塊音訊重複踩雷'
+
+
 def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
     """『Gemini 聽到什麼』：內容沒變不重印（避免洗版），但新一輪要能重新印——
     即使新一輪的內容剛好跟上一輪相同，也不該被舊的去重狀態卡住。
@@ -264,5 +281,6 @@ if __name__ == '__main__':
     test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty()
     test_greet_uses_realtime_input_not_client_content()
     test_build_gemini_client_prefers_vertex_adc_over_api_key()
+    test_feed_survives_gemini_closing_session_first()
     test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')

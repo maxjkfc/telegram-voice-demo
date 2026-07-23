@@ -33,6 +33,7 @@ from pytgcalls.types import MediaStream
 from pytgcalls.types import RecordStream
 from pytgcalls.types import StreamFrames
 from pytgcalls.types.raw import AudioParameters
+from websockets.exceptions import ConnectionClosed
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
@@ -136,9 +137,16 @@ class CallBridge:
             log.info('🔇 沒聲音了，等 AI 回應中…%s', self._expected_wait_hint())
         if self._session is None:
             return
-        await self._session.send_realtime_input(
-            audio=gt.Blob(data=pcm, mime_type=f'audio/pcm;rate={IN_RATE}'),
-        )
+        try:
+            await self._session.send_realtime_input(
+                audio=gt.Blob(data=pcm, mime_type=f'audio/pcm;rate={IN_RATE}'),
+            )
+        except ConnectionClosed:
+            # Gemini 那端自己把 session 關了（例如一輪對話結束、閒置逾時），麥克風還在送
+            # 下一塊音訊過來——這是正常會發生的競態，不是我們自己的錯，不該讓整個
+            # WebSocket handler 因為一個未接住的例外而當掉（之前實測真的會讓 aiohttp
+            # 的 request handler 直接爆例外）。
+            self._session = None
 
     def _expected_wait_hint(self) -> str:
         """用這通已經量到的歷史數字幫使用者校準「這個等待正不正常」，而不是讓他純猜。"""
