@@ -24,7 +24,7 @@ import main as main_mod  # noqa: E402
 
 IN_RATE = 16_000
 ROUNDS = int(os.getenv('PROBE_ROUNDS', '5'))
-MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-live-preview')
+MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-lite-preview')
 CONFIG = {
     'response_modalities': ['AUDIO'],
     'system_instruction': os.getenv(
