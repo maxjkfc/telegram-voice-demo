@@ -210,6 +210,25 @@ def test_greet_uses_realtime_input_not_client_content():
     assert bridge._session.sent == [{'text': '你好'}], bridge._session.sent
 
 
+def test_build_gemini_client_prefers_vertex_adc_over_api_key():
+    """兩者都設的時候要選 Vertex ADC，不是撿到 API key 就走——這正是上次搞混
+    「明明沒設 API key，連線卻走了 API key」的那個順序問題，釘住避免又改回去。
+    """
+    orig_project = os.environ.get('GOOGLE_CLOUD_PROJECT')
+    os.environ['GOOGLE_CLOUD_PROJECT'] = 'test-project'  # GEMINI_API_KEY 已在檔案開頭設好
+    try:
+        with _capture_log() as logged:
+            main.build_gemini_client()
+    finally:
+        if orig_project is None:
+            del os.environ['GOOGLE_CLOUD_PROJECT']
+        else:
+            os.environ['GOOGLE_CLOUD_PROJECT'] = orig_project
+
+    assert any('Vertex ADC' in m for m in logged), f'兩者都有時應該選 Vertex：{logged}'
+    assert not any('AI Studio' in m for m in logged), f'不該選到 API key：{logged}'
+
+
 def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
     """『Gemini 聽到什麼』：內容沒變不重印（避免洗版），但新一輪要能重新印——
     即使新一輪的內容剛好跟上一輪相同，也不該被舊的去重狀態卡住。
@@ -244,5 +263,6 @@ if __name__ == '__main__':
     test_stop_indicator_debounces_brief_pause_but_not_real_stop()
     test_expected_wait_hint_uses_historical_p50_and_stays_honest_when_empty()
     test_greet_uses_realtime_input_not_client_content()
+    test_build_gemini_client_prefers_vertex_adc_over_api_key()
     test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')
