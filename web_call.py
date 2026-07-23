@@ -57,22 +57,31 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse()
     await ws.prepare(request)
 
-    bridge = m.CallBridge(WsSpeaker(ws), m.build_gemini_client(), chat_id=0)
+    # build_gemini_client()/CallBridge() 建構也放進 try：認證設定本身有問題
+    # （例如 ADC 沒登入、GOOGLE_CLOUD_PROJECT 打錯）可能在這裡就直接拋例外，
+    # 放在 try 外面的話整個 handler 會沒告知瀏覽器就當掉，跟「卡住」看起來一樣。
+    bridge = None
     try:
+        client = m.build_gemini_client()
+        bridge = m.CallBridge(WsSpeaker(ws), client, chat_id=0)
         await asyncio.wait_for(bridge.start(), timeout=CONNECT_TIMEOUT_S)
     except TimeoutError:
         m.log.exception('連上 Gemini Live 逾時')
-        await bridge.close()  # wait_for 逾時只取消外層 await，內部 _pump/_writer 這兩個
-        # task 是另外用 create_task 開的，不會跟著自動取消，要手動關掉。
+        if bridge:
+            await bridge.close()  # wait_for 逾時只取消外層 await，內部 _pump/_writer
+            # 這兩個 task 是另外用 create_task 開的，不會跟著自動取消，要手動關掉。
         if not ws.closed:
             await ws.send_str(
-                f'error:連上 Gemini Live 逾時（{CONNECT_TIMEOUT_S:.0f} 秒內沒回應），'
-                f'檢查 GEMINI_API_KEY / GEMINI_MODEL 是否正確',
+                f'error:連上 Gemini Live 逾時（{CONNECT_TIMEOUT_S:.0f} 秒內沒回應）。'
+                f'看伺服器終端機開頭那行「Gemini 認證：...」是走 API key 還是 Vertex '
+                f'ADC，再對應檢查金鑰/GOOGLE_CLOUD_PROJECT/ADC 有沒有問題，'
+                f'或 GEMINI_MODEL 是否還有效',
             )
         return ws
     except Exception as exc:
         m.log.exception('連上 Gemini Live 失敗')
-        await bridge.close()
+        if bridge:
+            await bridge.close()
         if not ws.closed:
             await ws.send_str(f'error:連上 Gemini Live 失敗：{exc}')
         return ws

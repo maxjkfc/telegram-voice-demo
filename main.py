@@ -279,13 +279,17 @@ class CallBridge:
 def build_gemini_client() -> genai.Client:
     """有 GEMINI_API_KEY 走 AI Studio；沒有就走 Vertex（吃 GOOGLE_CLOUD_PROJECT + ADC）。
 
-    ai-agent 那邊兩種都可能，這裡不猜，照環境變數決定。
+    ai-agent 那邊兩種都可能，這裡不猜，照環境變數決定。挑了哪一種印出來，
+    不然「連線卡住/失敗」時完全看不出是照 API key 還是 ADC 在跑，會查錯方向。
     """
     if key := os.getenv('GEMINI_API_KEY'):
+        log.info('Gemini 認證：AI Studio API key')
         return genai.Client(api_key=key)
-    if os.getenv('GOOGLE_CLOUD_PROJECT'):
+    if project := os.getenv('GOOGLE_CLOUD_PROJECT'):
+        location = os.getenv('GOOGLE_CLOUD_LOCATION', '(未設定，用 SDK 預設)')
+        log.info('Gemini 認證：Vertex ADC，project=%s location=%s', project, location)
         return genai.Client(vertexai=True)
-    raise SystemExit('缺 GEMINI_API_KEY（AI Studio）或 GOOGLE_CLOUD_PROJECT（Vertex），見 README')
+    raise SystemExit('缺 GEMINI_API_KEY（AI Studio）或 GOOGLE_CLOUD_PROJECT（Vertex ADC），見 README')
 
 
 def _rms(pcm: bytes) -> float:
