@@ -31,6 +31,25 @@ class FakeSession:
         self.sent.append(kwargs)
 
 
+class _FailingConnectSession:
+    async def __aenter__(self):
+        raise RuntimeError('boom: model not found')
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakeGeminiConnectFails:
+    """假的 gemini client：aio.live.connect() 一進 async with 就拋例外，
+    模擬 Vertex 用錯 model 名稱時 Google 很快回 CLOSE 1008 的情況。
+    """
+    class aio:
+        class live:
+            @staticmethod
+            def connect(model, config):
+                return _FailingConnectSession()
+
+
 class _capture_log:
     """暫時接管 main.log.info，收集訊息文字，離開時還原。"""
 
@@ -246,6 +265,30 @@ def test_feed_survives_gemini_closing_session_first():
     assert bridge._session is None, 'session 已關閉，該清掉避免下一塊音訊重複踩雷'
 
 
+def test_start_surfaces_connect_failure_quickly_instead_of_hanging():
+    """實測抓到的真 bug：Vertex 用錯 model 名稱時 Google 1.7 秒就回了清楚的
+    CLOSE 1008 錯誤，但 start() 原本只會傻等 _ready，把這個快速錯誤硬拖到呼叫端
+    自己包的 timeout（例如 web_call.py 的 15 秒）才顯現。這裡用 1 秒的外層
+    wait_for 當安全網：如果 start() 沒把 _pump 的例外重新拋出、只顧著等 _ready，
+    這條測試會因為 wait_for 逾時而失敗，訊息會是 TimeoutError 不是 RuntimeError。
+    """
+    bridge = main.CallBridge(FakeCall(), gemini=FakeGeminiConnectFails(), chat_id=42)
+
+    async def run():
+        await asyncio.wait_for(bridge.start(), timeout=1)
+
+    try:
+        asyncio.run(run())
+        raised = None
+    except Exception as e:  # noqa: BLE001 — 就是要看拋出來的是哪一種例外
+        raised = e
+
+    assert isinstance(raised, RuntimeError), (
+        f'應該立刻拋出 _pump 的原始例外，實際是 {type(raised).__name__}: {raised}'
+    )
+    assert str(raised) == 'boom: model not found'
+
+
 def test_interim_indicator_dedupes_and_resets_on_turn_boundary():
     """『Gemini 聽到什麼』：內容沒變不重印（避免洗版），但新一輪要能重新印——
     即使新一輪的內容剛好跟上一輪相同，也不該被舊的去重狀態卡住。
@@ -282,5 +325,6 @@ if __name__ == '__main__':
     test_greet_uses_realtime_input_not_client_content()
     test_build_gemini_client_prefers_vertex_adc_over_api_key()
     test_feed_survives_gemini_closing_session_first()
+    test_start_surfaces_connect_failure_quickly_instead_of_hanging()
     test_interim_indicator_dedupes_and_resets_on_turn_boundary()
     print('OK')

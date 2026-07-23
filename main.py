@@ -101,8 +101,22 @@ class CallBridge:
         )
 
     async def start(self):
-        self._tasks = [asyncio.create_task(self._pump()), asyncio.create_task(self._writer())]
-        await self._ready.wait()
+        """等連上 Gemini，或連線在中途就失敗——實測過 Vertex 用錯 model 名稱時，
+        Google 1.7 秒就回了清楚的錯誤，但只傻等 _ready 的話會被硬拖到呼叫端自己
+        包的 timeout（例如 web_call.py 的 15 秒）才發現，白白多等十幾秒看不出原因。
+        """
+        pump_task = asyncio.create_task(self._pump())
+        self._tasks = [pump_task, asyncio.create_task(self._writer())]
+        ready_task = asyncio.create_task(self._ready.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {ready_task, pump_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if pump_task in done and not self._ready.is_set():
+                pump_task.result()  # _pump 提前結束：多半是例外，這裡讓它重新拋出
+        finally:
+            if not ready_task.done():
+                ready_task.cancel()
 
     async def greet(self, text: str = '（通話已接通）請先跟對方打招呼。'):
         """讓 AI 先開口。
