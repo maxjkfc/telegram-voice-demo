@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "voice-demo-web",
+      "runtimeExecutable": "env",
+      "runtimeArgs": ["GEMINI_API_KEY=preview-placeholder-not-real", "uv", "run", "web_call.py"],
+      "port": 8765
+    }
+  ]
+}

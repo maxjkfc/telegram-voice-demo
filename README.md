@@ -62,6 +62,28 @@ Gemini 會把那個當成「對方在插話」而觸發 barge-in、清掉自己�
 uv run test_local_call.py
 ```
 
+### 瀏覽器版本：解決同機回授
+
+`local_call.py` 用 PortAudio，沒有回音消除，才需要戴耳機繞開。`web_call.py` 換成
+瀏覽器的 `getUserMedia`（`echoCancellation: true`）——這是 Zoom / Meet / Discord
+用來解決「自己的聲音被自己麥克風錄回去」的同一套標準技術，PortAudio 完全沒有。
+
+中間的 `CallBridge` 一樣是 `main.py`那一份，一行沒改；音訊改成走 WebSocket，
+瀏覽器負責真的收發聲音，這支伺服器負責轉給 Gemini（API key 留在伺服器端，
+不會進到瀏覽器頁面裡）。
+
+```bash
+uv run web_call.py
+```
+
+開瀏覽器到 http://localhost:8765，按「開始通話」，允許麥克風權限（不用戴耳機）。
+延遲 log、逐字稿、`🎤`/`👂`/`🔇` 提示一樣印在**伺服器**的終端機，網頁本身只管收發聲音。
+
+假設 Chrome 桌面版：取樣率靠 `new AudioContext({sampleRate: N})` 顯式指定成
+輸入 16k / 輸出 24k 跟 Gemini 對齊，沒有做動態協商或重取樣（已用真的瀏覽器
+驗證過這個假設在 Chrome 上成立，兩邊都精確拿到要求的值，沒有靜默 fallback）。
+其他瀏覽器/OS 不保證這件事，出問題先看瀏覽器主控台印出的實際取樣率。
+
 ## 架構
 
 ### 資料流

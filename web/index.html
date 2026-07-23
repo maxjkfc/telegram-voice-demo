@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>voice-demo — 瀏覽器測試</title>
+<style>
+  body { font-family: -apple-system, sans-serif; max-width: 32rem; margin: 3rem auto; padding: 0 1rem; }
+  button { font-size: 1.1rem; padding: 0.6rem 1.2rem; margin-right: 0.5rem; }
+  #status { margin-top: 1.5rem; color: #555; white-space: pre-line; }
+  label { display: block; margin: 1rem 0; }
+</style>
+</head>
+<body>
+  <h1>voice-demo（瀏覽器版）</h1>
+  <p>只負責收發聲音，靠瀏覽器內建回音消除排除同機喇叭+麥克風的回授。
+     逐字稿、延遲、🎤/👂/🔇 提示都印在伺服器的終端機，這裡不重複顯示。</p>
+
+  <label><input type="checkbox" id="greet"> 通話一開始就讓 AI 先開口</label>
+
+  <button id="start">開始通話</button>
+  <button id="stop" disabled>結束通話</button>
+
+  <div id="status">尚未開始。</div>
+
+<script>
+const IN_RATE = 16000;   // 跟 main.py 的 IN_RATE 對齊，Gemini 吃這個
+const OUT_RATE = 24000;  // 跟 main.py 的 OUT_RATE 對齊，Gemini 吐這個
+const CHUNK_SAMPLES = 2048; // ScriptProcessorNode 只能用 2 的冪次；~128ms/塊
+
+const startBtn = document.getElementById('start');
+const stopBtn = document.getElementById('stop');
+const status = document.getElementById('status');
+const greetBox = document.getElementById('greet');
+
+let ws, inCtx, outCtx, micStream, processor, nextPlayTime;
+
+function setStatus(text) { status.textContent = text; }
+
+function floatTo16(input) {
+  const out = new Int16Array(input.length);
+  for (let i = 0; i < input.length; i++) {
+    const s = Math.max(-1, Math.min(1, input[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+function int16ToFloat(int16) {
+  const out = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) out[i] = int16[i] / 0x8000;
+  return out;
+}
+
+function playChunk(arrayBuffer) {
+  const int16 = new Int16Array(arrayBuffer);
+  const floats = int16ToFloat(int16);
+  const buffer = outCtx.createBuffer(1, floats.length, OUT_RATE);
+  buffer.copyToChannel(floats, 0);
+  const src = outCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(outCtx.destination);
+  const startAt = Math.max(outCtx.currentTime, nextPlayTime);
+  src.start(startAt);
+  nextPlayTime = startAt + buffer.duration;
+}
+
+async function start() {
+  startBtn.disabled = true;
+
+  // 兩個 AudioContext 都在使用者點擊的呼叫堆疊裡同步建立，滿足瀏覽器的
+  // autoplay/手勢政策；建立時機晚了會被瀏覽器擋住不給播放。
+  outCtx = new AudioContext({ sampleRate: OUT_RATE });
+  inCtx = new AudioContext({ sampleRate: IN_RATE });
+  nextPlayTime = 0;
+
+  if (outCtx.sampleRate !== OUT_RATE || inCtx.sampleRate !== IN_RATE) {
+    // ponytail: 沒做動態重取樣，這裡只誠實告知——桌面 Chrome 通常會給你要的值，
+    // 真的不是這個值，音高/語速會不對，Gemini 那端也會誤判。
+    setStatus(`警告：瀏覽器實際給的取樣率是 輸入=${inCtx.sampleRate} 輸出=${outCtx.sampleRate}，`
+      + `跟預期的 ${IN_RATE}/${OUT_RATE} 不同，聲音可能會怪怪的。`);
+  }
+
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = async () => {
+    if (greetBox.checked) ws.send('greet');
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      });
+    } catch (err) {
+      // stop() 結尾會把狀態列蓋成「已結束」，錯誤原因要在它之後設定才留得住
+      stop();
+      setStatus('麥克風權限被拒絕或裝置不存在：' + err.message);
+      return;
+    }
+    const source = inCtx.createMediaStreamSource(micStream);
+    processor = inCtx.createScriptProcessor(CHUNK_SAMPLES, 1, 1);
+    processor.onaudioprocess = (e) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const int16 = floatTo16(e.inputBuffer.getChannelData(0));
+      ws.send(int16.buffer);
+    };
+    // ScriptProcessorNode 要接到輸出才會觸發 onaudioprocess；接一個零音量的
+    // GainNode 到喇叭，讓音訊圖跑起來但不會真的把麥克風聲音播出來造成回授。
+    const mute = inCtx.createGain();
+    mute.gain.value = 0;
+    source.connect(processor);
+    processor.connect(mute);
+    mute.connect(inCtx.destination);
+
+    stopBtn.disabled = false;
+    setStatus('通話中——對著麥克風講話，細節看伺服器終端機的 log。');
+  };
+
+  ws.onmessage = (e) => playChunk(e.data);
+  ws.onerror = () => setStatus('WebSocket 錯誤，看瀏覽器主控台。');
+  ws.onclose = () => setStatus('連線已關閉。');
+}
+
+function stop() {
+  if (processor) processor.disconnect();
+  if (micStream) micStream.getTracks().forEach((t) => t.stop());
+  if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+  if (inCtx) inCtx.close();
+  if (outCtx) outCtx.close();
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  setStatus('已結束。');
+}
+
+startBtn.onclick = start;
+stopBtn.onclick = stop;
+</script>
+</body>
+</html>
