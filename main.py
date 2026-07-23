@@ -50,7 +50,7 @@ SPEECH_RMS = int(os.getenv('SPEECH_RMS', '500'))  # 16-bit PCM，靜音約 < 500
 # 「停止說話」提示的 debounce：講話中間正常換氣的停頓通常 <400ms，久一點才算真的講完
 STOP_TALKING_DEBOUNCE_S = float(os.getenv('STOP_TALKING_DEBOUNCE_S', '0.4'))
 
-MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-lite-preview')
+MODEL = os.getenv('GEMINI_MODEL', 'gemini-live-2.5-flash-native-audio')
 SYSTEM_PROMPT = os.getenv(
     'SYSTEM_PROMPT',
     '你是一個親切的業務助理，正在跟客戶講電話。用口語的繁體中文，簡短回應，一次不要超過三句話。',
@@ -122,7 +122,7 @@ class CallBridge:
         """讓 AI 先開口。
 
         故意用 send_realtime_input(text=...) 而不是 send_client_content()：後者官方文件
-        對 gemini-3.1-flash-lite-preview 這代模型明講是拿來 seed 對話開場的歷史脈絡，
+        對 gemini-live-2.5-flash-native-audio 這代模型明講是拿來 seed 對話開場的歷史脈絡，
         不是拿來觸發「現在講一句話」；混用曾經觀察到「AI 開場講完之後，後續麥克風的
         realtime audio 完全沒有任何回應」——連 interim transcription 都沒有，不是慢，
         是整條沒動。send_realtime_input 跟麥克風音訊走同一種「即時輸入」語意，不會
