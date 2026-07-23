@@ -18,6 +18,7 @@ local_call.py 用同一台機器的喇叭+麥克風測試時，AI 自己的聲�
 需要的規格對齊（輸入 16k、輸出 24k），沒有做動態協商或重取樣；其他瀏覽器/
 作業系統不保證真的給你要求的取樣率，聲音怪怪的話先看瀏覽器主控台印出的實際值。
 """
+import asyncio
 import os
 from pathlib import Path
 
@@ -31,6 +32,10 @@ import main as m  # noqa: E402
 
 PORT = int(os.getenv('WEB_CALL_PORT', '8765'))
 STATIC_DIR = Path(__file__).parent / 'web'
+# CallBridge.start() 本身沒有 timeout：金鑰錯誤、額度用完、模型名稱過期，這些狀況
+# 都只會讓 _ready 永遠不 set，網頁那端「按開始通話就卡住」看起來一模一樣，卻分不出
+# 是哪個原因。這裡補一個 timeout，把「卡住」轉成一則看得懂的錯誤訊息送回瀏覽器。
+CONNECT_TIMEOUT_S = float(os.getenv('GEMINI_CONNECT_TIMEOUT_S', '15'))
 
 
 class WsSpeaker:
@@ -53,7 +58,24 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
     await ws.prepare(request)
 
     bridge = m.CallBridge(WsSpeaker(ws), m.build_gemini_client(), chat_id=0)
-    await bridge.start()
+    try:
+        await asyncio.wait_for(bridge.start(), timeout=CONNECT_TIMEOUT_S)
+    except TimeoutError:
+        m.log.exception('連上 Gemini Live 逾時')
+        await bridge.close()  # wait_for 逾時只取消外層 await，內部 _pump/_writer 這兩個
+        # task 是另外用 create_task 開的，不會跟著自動取消，要手動關掉。
+        if not ws.closed:
+            await ws.send_str(
+                f'error:連上 Gemini Live 逾時（{CONNECT_TIMEOUT_S:.0f} 秒內沒回應），'
+                f'檢查 GEMINI_API_KEY / GEMINI_MODEL 是否正確',
+            )
+        return ws
+    except Exception as exc:
+        m.log.exception('連上 Gemini Live 失敗')
+        await bridge.close()
+        if not ws.closed:
+            await ws.send_str(f'error:連上 Gemini Live 失敗：{exc}')
+        return ws
     m.log.info('瀏覽器已連線，Gemini session 就緒')
 
     try:

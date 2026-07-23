@@ -38,7 +38,7 @@ const stopBtn = document.getElementById('stop');
 const status = document.getElementById('status');
 const greetBox = document.getElementById('greet');
 
-let ws, inCtx, outCtx, micStream, processor, nextPlayTime;
+let ws, inCtx, outCtx, micStream, processor, nextPlayTime, hadServerError;
 
 function setStatus(text) { status.textContent = text; }
 
@@ -78,6 +78,7 @@ async function start() {
   outCtx = new AudioContext({ sampleRate: OUT_RATE });
   inCtx = new AudioContext({ sampleRate: IN_RATE });
   nextPlayTime = 0;
+  hadServerError = false;
 
   if (outCtx.sampleRate !== OUT_RATE || inCtx.sampleRate !== IN_RATE) {
     // ponytail: 沒做動態重取樣，這裡只誠實告知——桌面 Chrome 通常會給你要的值，
@@ -125,9 +126,18 @@ async function start() {
     setStatus('通話中——對著麥克風講話，細節看伺服器終端機的 log。');
   };
 
-  ws.onmessage = (e) => playChunk(e.data);
-  ws.onerror = () => setStatus('WebSocket 錯誤，看瀏覽器主控台。');
-  ws.onclose = () => setStatus('連線已關閉。');
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+      // 伺服器連 Gemini 失敗時送文字錯誤（例如金鑰錯、模型名稱過期、額度用完），
+      // 不然「按開始通話卡住」看起來都一樣，分不出是哪個原因。
+      hadServerError = e.data.startsWith('error:');
+      setStatus(hadServerError ? e.data.slice(6) : e.data);
+      return;
+    }
+    playChunk(e.data);
+  };
+  ws.onerror = () => setStatus('WebSocket 錯誤，看瀏覽器主控台，也看伺服器終端機的 log。');
+  ws.onclose = () => { if (!hadServerError) setStatus('連線已關閉。'); };
 }
 
 function stop() {

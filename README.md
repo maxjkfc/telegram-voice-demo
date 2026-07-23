@@ -84,6 +84,14 @@ uv run web_call.py
 驗證過這個假設在 Chrome 上成立，兩邊都精確拿到要求的值，沒有靜默 fallback）。
 其他瀏覽器/OS 不保證這件事，出問題先看瀏覽器主控台印出的實際取樣率。
 
+**按「開始通話」卡住沒反應**：`CallBridge.start()` 本身沒有 timeout，金鑰錯誤、
+模型名稱過期、額度用完，這些狀況都只會讓連線卡住，網頁上看起來跟「什麼都沒發生」
+一樣。`web_call.py` 對連 Gemini Live 這一步包了 timeout（預設 15 秒，
+`GEMINI_CONNECT_TIMEOUT_S` 可調），逾時或連線失敗都會回一則文字錯誤到網頁上
+（例如「連上 Gemini Live 逾時，檢查 GEMINI_API_KEY / GEMINI_MODEL 是否正確」），
+不會再無聲卡住。看到這則訊息先檢查 `.env` 的 `GEMINI_API_KEY`/`GEMINI_MODEL`，
+再看伺服器終端機的完整例外訊息。
+
 ## 架構
 
 ### 資料流
