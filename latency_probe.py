@@ -1,10 +1,11 @@
 """只量 Gemini Live 這一段的延遲，不需要 TG 帳號、不需要有人接電話。
 
 通話那段的延遲要真的打一通才算數（main.py 會逐回合 log）；這支先把 AI 這段的
-數字釘住，判斷「值不值得繼續往 tg-gateway 移植」通常看這個就夠。
+數字釘住，判斷「值不值得繼續往正式服務移植」通常看這個就夠。
 
     uv run latency_probe.py            # 用文字 prompt 觸發，量 LLM+TTS
     uv run latency_probe.py voice.wav  # 餵 16k mono wav，多量到 ASR 那段
+                                       # wav 尾端要留 ~1.5s 靜音，VAD 才判得出講完，否則會卡住
 """
 import asyncio
 import os

@@ -93,6 +93,9 @@ async def ws_handler(request: web.Request) -> web.WebSocketResponse:
                 await bridge.feed(msg.data)
             elif msg.type == WSMsgType.TEXT and msg.data == 'greet':
                 await bridge.greet()
+            elif msg.type == WSMsgType.TEXT:
+                # 瀏覽器回報的診斷資訊（例如實際取樣率）；印在終端機跟其他訊號放一起看
+                m.log.info('瀏覽器回報：%s', msg.data)
             elif msg.type == WSMsgType.ERROR:
                 m.log.warning('WebSocket 錯誤: %s', ws.exception())
     finally:

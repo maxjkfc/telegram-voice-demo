@@ -91,6 +91,9 @@ async function start() {
   ws.binaryType = 'arraybuffer';
 
   ws.onopen = async () => {
+    // 把實際取樣率回報給伺服器印在終端機——頁面上的警告會被後續狀態蓋掉，
+    // 終端機那行才是查「聲音怪怪的」時翻得到的紀錄
+    ws.send(`實際取樣率 輸入=${inCtx.sampleRate} 輸出=${outCtx.sampleRate}（預期 ${IN_RATE}/${OUT_RATE}）`);
     if (greetBox.checked) ws.send('greet');
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
