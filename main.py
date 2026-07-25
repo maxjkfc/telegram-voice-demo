@@ -21,6 +21,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types as gt
+from google.genai.errors import APIError
 from pyrogram import Client
 from pytgcalls import PyTgCalls
 from pytgcalls import filters as fl
@@ -38,11 +39,18 @@ from websockets.exceptions import ConnectionClosed
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('voice-demo')
+if os.getenv('TG_DEBUG'):  # TG_DEBUG=1 看 MTProto 底層封包，診斷「更新有沒有被推進來」
+    logging.getLogger('pyrogram').setLevel(logging.DEBUG)
 
 IN_RATE = 16_000    # Gemini Live 吃的取樣率；直接叫 ntgcalls 錄成這個規格，省掉重取樣
 OUT_RATE = 24_000   # Gemini Live 吐出來的取樣率；通話上行也設成一樣，同上
-FRAME_MS = 20
-FRAME_BYTES = OUT_RATE * FRAME_MS // 1000 * 2  # 16-bit mono
+# 10ms 不是我們挑的，是 ntgcalls 的硬性契約：AudioSink::frameTime()=10ms、frameRate()=100、
+# frameSize()=sampleRate*16/8/100*channels。關鍵在 AudioStreamer::sendData 完全忽略我們傳進去
+# 的長度，固定只讀 frameSize() 那麼多 bytes，上游 StreamManager::sendExternalFrame 也不切塊——
+# 所以送 20ms(960B) 的話，後面那 10ms 會被無聲丟棄，等於一半的語音從沒送出去，對方聽到的是
+# 破音、斷斷續續。這個常數要跟 OUT_RATE 一起改，不能各改各的。
+FRAME_MS = 10
+FRAME_BYTES = OUT_RATE * FRAME_MS // 1000 * 2  # 16-bit mono；24k 單聲道 = 480 bytes
 
 # 只給「量延遲」用的土砲止語偵測：真正的 VAD 在 Gemini 那邊，我們不拿這個門檻擋任何東西。
 # 沒有它的話，通話持續送靜音 frame，「對方最後說話的時間」會永遠等於現在，延遲會假性歸零。
@@ -71,6 +79,23 @@ LIVE_CONFIG = {
     'output_audio_transcription': gt.AudioTranscriptionConfig(),
 }
 TRANSCRIPT_DIR = Path(os.getenv('TRANSCRIPT_DIR', 'transcripts'))
+
+
+def _watch_task(task: asyncio.Task, what: str):
+    """背景 task 死了就大聲喊。
+
+    start() 之後沒人會 await _pump/_writer，所以它們如果拋例外（APIError、配額、
+    通話已掛斷還在 send_frame…），Python 只會在 GC 時碎念一句 Task exception was
+    never retrieved——而 close() 的 cancel+clear 連那句都吃掉。症狀就變成「AI 突然
+    不回話」而 log 一片乾淨。這種靜默失敗剛剛才害我們查錯方向好幾個小時。
+    """
+    def done(t: asyncio.Task):
+        if t.cancelled():
+            return
+        if exc := t.exception():
+            log.error('⚠️ %s 異常結束，這通之後不會正常運作：%r', what, exc, exc_info=exc)
+
+    task.add_done_callback(done)
 
 
 class CallBridge:
@@ -106,7 +131,8 @@ class CallBridge:
         包的 timeout（例如 web_call.py 的 15 秒）才發現，白白多等十幾秒看不出原因。
         """
         pump_task = asyncio.create_task(self._pump())
-        self._tasks = [pump_task, asyncio.create_task(self._writer())]
+        writer_task = asyncio.create_task(self._writer())
+        self._tasks = [pump_task, writer_task]
         ready_task = asyncio.create_task(self._ready.wait())
         try:
             done, _ = await asyncio.wait(
@@ -117,17 +143,22 @@ class CallBridge:
         finally:
             if not ready_task.done():
                 ready_task.cancel()
+        # 連上之後才掛監看：連線階段的例外已經由上面 result() 拋給呼叫端，重複再 log 一次
+        # 只會讓同一件事看起來像兩個問題
+        _watch_task(pump_task, '_pump（Gemini → 佇列）')
+        _watch_task(writer_task, '_writer（佇列 → 通話）')
 
     async def greet(self, text: str = '（通話已接通）請先跟對方打招呼。'):
         """讓 AI 先開口。
 
-        故意用 send_realtime_input(text=...) 而不是 send_client_content()：後者官方文件
-        對 gemini-live-2.5-flash-native-audio 這代模型明講是拿來 seed 對話開場的歷史脈絡，
-        不是拿來觸發「現在講一句話」；混用曾經觀察到「AI 開場講完之後，後續麥克風的
-        realtime audio 完全沒有任何回應」——連 interim transcription 都沒有，不是慢，
-        是整條沒動。send_realtime_input 跟麥克風音訊走同一種「即時輸入」語意，不會
-        讓 session 的 turn 狀態卡住。
+        用 send_realtime_input(text=...)，跟麥克風音訊同一種「即時輸入」語意。
+        （歷史備註：曾把「開場後麥克風沒反應」歸咎於 send_client_content 的語意，
+        實際根因是 _pump 沒包 while、第一輪結束就自己關掉 session——兩種送法在
+        Vertex native-audio 上實測都能正常觸發開場白。）
         """
+        if self._session is None:  # 已被對端收線；不擋的話這裡是 NoneType AttributeError
+            log.warning('⚠️ Gemini session 已關閉，跳過開場白')
+            return
         await self._session.send_realtime_input(text=text)
 
     async def feed(self, pcm: bytes):
@@ -161,6 +192,9 @@ class CallBridge:
             # WebSocket handler 因為一個未接住的例外而當掉（之前實測真的會讓 aiohttp
             # 的 request handler 直接爆例外）。
             self._session = None
+            # 但絕不能靜默：session 死了之後所有音訊都會被丟掉，使用者看到的只有
+            # 「🎤 有偵測到聲音但 Gemini 毫無反應」，跟一堆別的問題長得一樣。
+            log.warning('⚠️ Gemini 已關閉 session，之後的音訊不會送出——請重新開始通話')
 
     def _expected_wait_hint(self) -> str:
         """用這通已經量到的歷史數字幫使用者校準「這個等待正不正常」，而不是讓他純猜。"""
@@ -170,30 +204,56 @@ class CallBridge:
         return f'（這通目前 e2e p50≈{p50:.0f}ms）'
 
     async def _pump(self):
-        """Gemini → 佇列。"""
+        """Gemini → 佇列。
+
+        receive() 是「一個回合」的 iterator：SDK 原始碼收到 turn_complete 就 break，
+        所以外面必須再包一層 while，每回合重新拿 iterator。少這層的話，第一輪
+        講完就會走出 async with、自己把 session 關掉——AI Studio 舊模型不送
+        turn_complete 所以僥倖沒事，Vertex native-audio 會送，一輪就斷。
+        """
         async with self.gemini.aio.live.connect(model=MODEL, config=LIVE_CONFIG) as session:
             self._session = session
             self._ready.set()
             log.info('Gemini Live 已連線 chat_id=%s', self.chat_id)
-            async for msg in session.receive():
-                sc = msg.server_content
-                if sc and sc.interrupted:
-                    self._drain()  # 對方插話：丟掉還沒播出去的舊回覆
-                    self._turn_live = False
-                    log.info('barge-in，清空待播音訊')
-                if sc:
-                    self._on_transcript('customer', sc.input_transcription)
-                    self._on_transcript('ai', sc.output_transcription)
-                    self._on_interim(sc.interim_input_transcription)
-                if data := msg.data:
-                    if not self._turn_live:
-                        self._turn_live = True
-                        self._t_llm_first = time.monotonic()
-                    await self._out.put(data)
-                if sc and (sc.turn_complete or sc.generation_complete):
-                    self._turn_live = False
-                    self._last_interim = ''  # 下一輪重新開始，不跟上一輪的內容比對去重
-                    self._flush_transcript()
+            try:
+                while True:
+                    got_any = False
+                    async for msg in session.receive():
+                        got_any = True
+                        sc = msg.server_content
+                        if sc and sc.interrupted:
+                            self._drain()  # 對方插話：丟掉還沒播出去的舊回覆
+                            self._turn_live = False
+                            log.info('barge-in，清空待播音訊')
+                        if sc:
+                            self._on_transcript('customer', sc.input_transcription)
+                            self._on_transcript('ai', sc.output_transcription)
+                            self._on_interim(sc.interim_input_transcription)
+                        if data := msg.data:
+                            if not self._turn_live:
+                                self._turn_live = True
+                                self._t_llm_first = time.monotonic()
+                            await self._out.put(data)
+                        if sc and (sc.turn_complete or sc.generation_complete):
+                            self._turn_live = False
+                            self._last_interim = ''  # 下一輪重新開始，不跟上一輪比對去重
+                            self._flush_transcript()
+                    if not got_any:
+                        break  # 一則訊息都沒有的空回合 = 串流已斷，不能無窮重試
+            except ConnectionClosed:
+                pass  # 對端收線，下面統一 log
+            except APIError as e:
+                # SDK 在接收路徑把 ConnectionClosed 轉成 APIError（live.py:_receive），
+                # 所以上面那個 except 對 receive() 是抓不到的，只有送出路徑才用得到。
+                # close code 1000 = 對端正常收線（例如 session 到期、伺服器主動結束），
+                # 不是故障；其餘（1006 斷線等）才是真的出事，往上拋讓 _watch_task 喊。
+                if e.code != 1000:
+                    raise
+                log.info('Gemini 正常結束 session：%s', e.message or '無說明')
+            # 這才是真的「Gemini 端收線」。不 log 的話是無聲蒸發，之後的症狀
+            # （講話沒反應）會完全對不回這個時間點。
+            log.warning('⚠️ Gemini session 已結束（對端收線）chat_id=%s', self.chat_id)
+            self._session = None
 
     def _on_transcript(self, speaker: str, tr):
         """逐字稿分段累積；Gemini 標 finished 才落一句。"""
@@ -245,22 +305,35 @@ class CallBridge:
     async def _writer(self):
         """佇列 → 通話，切成 20ms frame 依實時節奏送出。
 
-        ponytail: 用 sleep 做土法節拍，沒有補償 drift。真的聽出飄移再換 monotonic 排程。
+        節拍用 monotonic 絕對時間排程，不用「送完睡 20ms」：後者每輪會多花掉 send_frame
+        與 event loop 的時間，實測 frame 間隔 21.1ms、比實時慢 4.9%（5 秒音訊少送
+        243ms）。播放端是實時的，這個赤字會累積成持續缺音——對方聽到的就是「AI 的
+        聲音不清楚」。改成對齊固定 deadline 後，單次抖動會在下一個 frame 自動補回來。
         """
+        next_at = time.monotonic()
         while True:
             try:
                 self._buf += await asyncio.wait_for(self._out.get(), timeout=FRAME_MS / 1000)
             except (asyncio.TimeoutError, TimeoutError):
-                pass
+                # 回合還在進行、等了一個 frame 的時間卻沒有新音訊、手上也湊不滿一個
+                # frame → 真的斷音。這個判斷刻意放在 timeout 這條路上：內層迴圈的離開
+                # 條件本來就是「不足一個 frame」，在迴圈外面無條件檢查的話每輪都會成立，
+                # 等於在數迴圈圈數而不是在數斷音。
+                if self._turn_live and len(self._buf) < FRAME_BYTES:
+                    self._underruns += 1
             while len(self._buf) >= FRAME_BYTES:
+                # 落後超過一個 frame＝剛結束一段沉默（回合之間），不是抖動。這時要重新
+                # 對齊，否則會拿「積欠的時間」把整段回覆瞬間灌出去，完全沒有節拍。
+                if next_at < time.monotonic() - FRAME_MS / 1000:
+                    next_at = time.monotonic()
                 frame = bytes(self._buf[:FRAME_BYTES])
                 del self._buf[:FRAME_BYTES]
                 await self.call_py.send_frame(self.chat_id, Device.MICROPHONE, frame)
                 if self._t_llm_first:
                     self._record_latency()
-                await asyncio.sleep(FRAME_MS / 1000)
-            if self._turn_live and len(self._buf) < FRAME_BYTES:
-                self._underruns += 1  # Gemini 供音跟不上播放 → 對方會聽到斷句
+                next_at += FRAME_MS / 1000
+                if (delay := next_at - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
 
     def _record_latency(self):
         """這回合第一個 frame 真的送進通話了，結算一次端到端延遲。"""
@@ -334,6 +407,14 @@ call_py = PyTgCalls(app)
 gemini = build_gemini_client()
 
 
+# 診斷用（暫時）：印出每一則原始 MTProto 更新的型別，切分「來電 offer 沒送到這個
+# session」vs「送到了但 pytgcalls 沒觸發接聽」。收訊息會看到 UpdateNewMessage 之類，
+# 來電應該看到 UpdatePhoneCall。確認完通話可整段刪除。
+@app.on_raw_update(group=100)
+async def _debug_raw(client, update, users, chats):
+    log.info('raw: %s', type(update).__name__)
+
+
 async def open_call(chat_id: int) -> CallBridge:
     """接聽或撥出：上行走 external audio，下行錄成 external frame 給我們接。"""
     bridge = CallBridge(call_py, gemini, chat_id)
@@ -373,7 +454,16 @@ async def on_frames(_, update: StreamFrames):
 
 
 async def main():
+    # Pyrogram 的 Dispatcher 把 handler worker 建在 Client.__init__ 當下抓到的 loop 上。
+    # app 是模組層建立的，所以只能跑在那條 loop——用 asyncio.run() 另開一條的話，
+    # 連線與 RPC 都正常，但 worker 全留在死 loop 上，更新照收卻永遠沒人派發：
+    # 症狀是「訊息、來電全部收不到」，且只會在關機時漏出一行 attached to a different
+    # loop。這種靜默失聰查起來極貴，寧可在這裡直接炸掉。
+    if app.loop is not asyncio.get_running_loop():
+        raise SystemExit('event loop 錯置：必須用 app.run(main())，不能用 asyncio.run(main())')
     await call_py.start()
+    me = await app.get_me()
+    log.info('已登入帳號：%s（@%s，id=%s）', me.first_name, me.username, me.id)
     if len(sys.argv) > 2 and sys.argv[1] == 'call':
         user = await app.get_users(sys.argv[2])
         log.info('撥出給 %s (%s)', sys.argv[2], user.id)
@@ -385,4 +475,4 @@ async def main():
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    app.run(main())  # 不可換成 asyncio.run()，原因見 main() 開頭的守衛

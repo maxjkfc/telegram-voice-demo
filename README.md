@@ -1,12 +1,19 @@
 # voice-demo — TG 語音通話 × AI 即時語音
 
 驗證一件事：**用 TG 個人帳號接一通語音通話，讓 AI 即時聽並即時講**。
-只是 demo，跟 likochat 主線服務無關，不共用 session、不進 DB。
+中間不接 STT/TTS——Gemini Live 本身就是 audio-in / audio-out。
+
+只是技術 demo：不共用任何正式服務的 session、不進 DB、一次一通。
+**現況：TG 來電接聽、雙向音訊、多輪對話都已實際打通。**
+
+排錯過程中踩到的坑（有幾個查了三輪才找到，而且都是「不會報錯」的那種）整理在
+[docs/debugging-postmortem.md](docs/debugging-postmortem.md)——要動這份程式碼之前值得先看，
+尤其是 frame 長度契約和 event loop 那兩節。
 
 ## 怎麼跑
 
 ```bash
-cp .env.example .env   # 填 TG_API_ID / TG_API_HASH / GEMINI_API_KEY
+cp .env.example .env   # 填 TG_API_ID / TG_API_HASH + 認證（見下）
 ```
 
 第一次要登入 TG（會問手機號 + 驗證碼），登完會產生 `voice_demo.session`：
@@ -27,11 +34,24 @@ uv run main.py call @someone
 uv run test_wiring.py
 ```
 
-**`GEMINI_MODEL` 常見錯誤**：`models/xxx is not found for API version v1beta` 代表
-model ID 過期或打錯，不是 key 的問題 — Live 模型改版比一般 Gemini 模型頻繁。
-目前預設 `gemini-3.1-flash-live-preview`；卡住時去
-[Live API 文件](https://ai.google.dev/gemini-api/docs/live-guide)的程式碼範例抓最新字串，
-不要用舊回答或舊截圖裡的名字。
+### 認證：Vertex ADC 優先，API key 是備援
+
+設了 `GOOGLE_CLOUD_PROJECT` 就走 Vertex（機器要先 `gcloud auth application-default login`），
+沒設才退回 `GEMINI_API_KEY`（AI Studio）。啟動時會印出實際採用哪一種——**不印出來的話，
+「連線卡住」根本分不出是走哪條路失敗的**，這是踩過坑才加的。
+
+**model ID 兩邊不通用**，這是最容易卡住的地方：Vertex 和 AI Studio 各有各的清單，
+名字互抄會得到 `Publisher model ... was not found`，而且症狀是**連線逾時**而不是明確錯誤。
+Vertex 這邊用 `gcloud` 查權威清單，不要用猜的、也不要照抄舊文章：
+
+```bash
+gcloud ai model-garden models list --model-filter=gemini \
+  --project=<你的 project> --billing-project=<你的 project> | grep -i live
+```
+
+寫 model 名稱時給**裸名**（`gemini-live-2.5-flash-native-audio`）就好，不要給
+`publishers/google/models/...` 完整路徑——SDK 會依 Vertex/AI Studio 自動補不同前綴，
+先補過的路徑再補一次會壞掉。
 
 ## 先測 AI，不碰 TG
 
@@ -112,7 +132,7 @@ flowchart LR
         pyro["Pyrogram<br/>持有 session"]
         ntg["NTgCalls (C++)<br/>編解碼 / 重取樣 / 抗抖動"]
         handler["on_frames handler<br/>+ RMS 止語偵測（量測用）"]
-        writer["_writer<br/>切 20ms frame、實時節拍"]
+        writer["_writer<br/>切 10ms frame、monotonic 節拍"]
         queue(["待播佇列"])
     end
 
@@ -124,7 +144,7 @@ flowchart LR
     handler -->|"send_realtime_input"| gem
     gem -->|"24k PCM mono"| queue
     queue --> writer
-    writer -->|"send_frame<br/>Device.MICROPHONE<br/>960 bytes / 20ms"| ntg
+    writer -->|"send_frame<br/>Device.MICROPHONE<br/>480 bytes / 10ms"| ntg
     ntg -->|"Opus"| webrtc
     webrtc --> spk
 
@@ -166,7 +186,7 @@ sequenceDiagram
     Note over G: VAD 判定講完 → 開始生成
     G-->>D: 第一個音訊 byte
     Note right of D: gemini 段延遲結算
-    D->>TG: send_frame（第一個 20ms）
+    D->>TG: send_frame（第一個 10ms）
     Note right of D: e2e 延遲結算 → log
     loop 剩餘回覆
         G-->>D: 音訊 chunk
@@ -189,10 +209,23 @@ sequenceDiagram
 | 通話收發 | PyTgCalls + NTgCalls（WebRTC）。Pyrogram 只出 MTProto 訊令，音訊層它沒有 |
 | 接聽 | `play(chat_id, MediaStream(ExternalMedia.AUDIO))` 開上行，`record(chat_id, RecordStream(audio=True))` 開下行 |
 | 收音 | `stream_frame(directions=INCOMING)` handler，直接拿 raw PCM |
-| 送音 | `send_frame(chat_id, Device.MICROPHONE, pcm)`，切 20ms frame 依實時節奏送 |
+| 送音 | `send_frame(chat_id, Device.MICROPHONE, pcm)`，切 **10ms** frame 依 monotonic 節拍送。長度不是隨便挑的，見下方 |
 | AI | Gemini Live（audio-in / audio-out 單一 websocket），不接 STT/TTS |
 | 重取樣 | 沒有。錄音直接設 16k mono、上行直接設 24k mono，讓 ntgcalls 去對規格 |
 | 插話 | Gemini 回 `interrupted` 就清掉待播佇列 |
+
+### frame 長度是硬性契約，送錯不會報錯
+
+`send_frame` 的長度**必須剛好等於** ntgcalls 的 `frameSize()`，也就是
+`sampleRate × 16/8 / 100 × channels`（24kHz 單聲道 = 480 bytes，對應 10ms、100 fps）。
+
+原因在 ntgcalls 的 C++ 實作：`AudioStreamer::sendData` **完全忽略呼叫端傳進去的長度**，
+固定只讀 `frameSize()` 那麼多 bytes，而上游 `StreamManager::sendExternalFrame` 也不做切塊。
+所以送 20ms（960 bytes）進去不會有任何錯誤或警告，只是**後面 10ms 被安靜丟棄**——
+一半的語音從來沒離開過這台機器，對方聽到的是破音、斷斷續續。
+
+改 `OUT_RATE` 就要一起改 `FRAME_MS`/`FRAME_BYTES`，`test_frame_size_matches_ntgcalls_contract`
+會擋下不一致。這種「送錯不報錯」的 API 是這個專案最貴的坑，細節見 postmortem。
 
 ## 客製人設與聲音
 
@@ -231,8 +264,8 @@ Google 官方**不標男女**，30 個聲音都只給風格形容詞（Firm / Br
 `--all` 跑完自己聽一輪最準。
 
 口氣是靠 `SYSTEM_PROMPT` 而不是靠音色 — 同一個音色寫「講話慢、有耐心、多用問句」跟
-寫「乾脆俐落、直接報價」聽起來會是兩個人。要對齊 likochat 的 AI 員工人設，
-把 `agent_profile` 那套 persona 文字貼進來即可。
+寫「乾脆俐落、直接報價」聽起來會是兩個人。已經有現成人設設定的話，把那段 persona
+文字直接貼進 `SYSTEM_PROMPT` 即可，記得補一句「這是通話，不要條列清單」。
 
 ## 逐字稿
 
@@ -324,9 +357,22 @@ uv run latency_probe.py
 - 沒有重連/斷線續播 — 掉線就重打。
 - 沒有 function calling（查 KB、查優惠）— 先確認語音迴圈本身通不通。
 
-## 已知風險（要移植到 tg-gateway 前必須先解）
+## 已知風險（要移植到正式服務前必須先解）
 
 1. **延遲**：Gemini Live 端到端要在 1 秒內才算能聽；實際數字要現場量。
-2. **副本綁定**：通話是長連線，必須釘在持有 session 的那個副本上；tg-gateway 現在的 DB-owner 機制沒有涵蓋通話。
+2. **副本綁定**：通話是長連線，必須釘在持有 TG session 的那個副本上。多副本部署時，
+   一般的「訊息可以任一副本處理」策略對通話不成立，要另外設計。
 3. **封號**：主動撥打陌生號碼比發訊息更容易被檢舉。
 4. **原生依賴**：NTgCalls 是原生 binary，wheel 只到 CPython 3.13，本專案固定 3.12。
+5. **session 會被 Gemini 主動收線**：close code 1000（正常關閉，例如 session 到期）之後，
+   這通後續的語音就不會再有回應。目前**沒有做自動重連**，掛掉就重打。
+
+## 授權與相依
+
+MIT。相依：[pytgcalls / NTgCalls](https://github.com/pytgcalls/ntgcalls)（WebRTC 通話層）、
+[Pyrogram (pyrofork)](https://github.com/Mayuri-Chan/pyrofork)（MTProto）、
+[google-genai](https://github.com/googleapis/python-genai)（Gemini Live）。
+
+TG 帳號請自負風險：這是 user account 自動化（userbot），
+[官方明說](https://core.telegram.org/api/obtaining_api_id)所有透過非官方 client 登入的帳號
+都會被列入觀察。不要拿主要帳號測。
